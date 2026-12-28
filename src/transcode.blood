@@ -1,0 +1,61 @@
+namespace ktx2tc
+
+extern service Transcoder {
+    fn size_fmt(data: [u8], level: u32, target_fmt: u32) -> u32 = "ktx2tc_size_fmt"
+    fn transcode_fmt(data: [u8], level: u32, target_fmt: u32, mut out: [u8]) -> u32 = "ktx2tc_transcode_fmt"
+}
+
+pub const FMT_ETC2: u32 = 1
+pub const FMT_BC3: u32 = 3
+pub const FMT_BC7: u32 = 6
+pub const FMT_ASTC_4X4: u32 = 10
+pub const FMT_RGBA32: u32 = 13
+
+pub fn transcode_level_fmt(data: [u8], level: u32, target_fmt: u32) -> Vec<u8> needs { Transcoder } fails { std.Malformed } {
+    let n = Transcoder.size_fmt(data, level, target_fmt)
+    if n == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    let out: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    let ok = Transcoder.transcode_fmt(data, level, target_fmt, mut out)
+    if ok != 1 {
+        fail std.Malformed { at: 0 }
+    }
+    out
+}
+
+test "transcode_fmt returns 0 for invalid data across the FFI" {
+    provide { Transcoder } {
+        let garbage: Vec<u8> = [1, 2, 3, 4]
+        let out: Vec<u8> = Vec.filled(16, 0)
+        let ok = Transcoder.transcode_fmt(garbage, 0, FMT_BC3, mut out)
+        assert ok == 0
+    }
+}
+
+test "transcode_level_fmt rejects invalid KTX2 with Malformed" {
+    provide { Transcoder } {
+        let garbage: Vec<u8> = [1, 2, 3, 4]
+        let failed = try { let _ = transcode_level_fmt(garbage, 0, FMT_BC3)?; false } catch { std.Malformed { .. } => true }
+        assert failed
+    }
+}
+
+test "transcodes a real KTX2 level 0 to RGBA32 through the FFI" {
+    provide { Transcoder, std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let rgba = transcode_level_fmt(data, 0, FMT_RGBA32)?
+        assert rgba.len() == 256 * 256 * 4
+        assert rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0
+    }
+}
+
+test "transcode_level_fmt emits BC3 blocks for a real KTX2" {
+    provide { Transcoder, std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let blocks = transcode_level_fmt(data, 0, FMT_BC3)?
+
+        assert blocks.len() == 64 * 64 * 16
+        assert blocks[0] != 0 || blocks[1] != 0 || blocks[2] != 0
+    }
+}

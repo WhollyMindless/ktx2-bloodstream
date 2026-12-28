@@ -1,0 +1,226 @@
+namespace mkcolors
+
+pub fn pad2(i: u64) -> str {
+    if i < 10 { "0${i}" } else { "${i}" }
+}
+
+pub fn spectrum(i: u64) -> u64 {
+    let h = i * 18
+    let sec = h / 60
+    let t = h % 60
+    let q = (255 * t) / 60
+    if sec == 0 { (255 << 16) | (q << 8) }
+    else if sec == 1 { ((255 - q) << 16) | (255 << 8) }
+    else if sec == 2 { (255 << 8) | q }
+    else if sec == 3 { ((255 - q) << 8) | 255 }
+    else if sec == 4 { (q << 16) | 255 }
+    else { (255 << 16) | (255 - q) }
+}
+
+pub const SIZE: u64 = 2048
+pub const COLS: u64 = 5
+pub const ROWS: u64 = 4
+pub const ROW_H: u64 = 512
+
+pub fn col_width(col: u64) -> u64 {
+    if col < 3 { 412 } else { 408 }
+}
+
+pub fn col_x0(col: u64) -> u64 {
+    loop (c: u64 = 0, x: u64 = 0) {
+        if c >= col {
+            break x
+        } else {
+            continue(c + 1, x + col_width(c))
+        }
+    }
+}
+
+pub fn overlay_rgba(i: u64) -> Vec<u8> {
+    let col = i % COLS
+    let x0 = col_x0(col)
+    let y0 = (i / COLS) * ROW_H
+    let w = col_width(col)
+    let rgb = spectrum(i)
+    let r = ((rgb >> 16) & 0xFF).to_u8()
+    let g = ((rgb >> 8) & 0xFF).to_u8()
+    let b = (rgb & 0xFF).to_u8()
+    let px: Vec<u8> = Vec.with_capacity(SIZE * SIZE * 4)
+    loop (y: u64 = 0) {
+        if y >= SIZE {
+            break
+        } else {
+            loop (x: u64 = 0) {
+                if x >= SIZE {
+                    break
+                } else {
+                    if x >= x0 && x < x0 + w && y >= y0 && y < y0 + ROW_H {
+                        px.push(r)
+                        px.push(g)
+                        px.push(b)
+                        px.push(255)
+                    } else {
+                        px.push(0)
+                        px.push(0)
+                        px.push(0)
+                        px.push(0)
+                    }
+                    continue(x + 1)
+                }
+            }
+            continue(y + 1)
+        }
+    }
+    px
+}
+
+pub fn base_rgba() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity(SIZE * SIZE * 4)
+    loop (p: u64 = 0) {
+        if p >= SIZE * SIZE {
+            break
+        } else {
+            px.push(128)
+            px.push(128)
+            px.push(128)
+            px.push(255)
+            continue(p + 1)
+        }
+    }
+    px
+}
+
+priv fn px_at(px: [u8], x: u64, y: u64) -> Vec<u8> {
+    let o = (y * SIZE + x) * 4
+    let q: Vec<u8> = Vec.new()
+    for k in 0..4 {
+        q.push(px[o + k])
+    }
+    q
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.write_out("usage: mkcolors <path-to-ktx>\n") ?? ()
+        1
+    } else {
+        let ktx = args[0].clone()
+        loop (i: u64 = 0) {
+            if i >= 20 {
+                break
+            } else {
+                let name = pad2(i)
+                let rgba_path = "output/fixtures/color_overlay_${name}.rgba"
+                let ktx2_path = "testdata/color_overlay_${name}.ktx2"
+                let done = "wrote ${ktx2_path}\n"
+                let rgba = overlay_rgba(i)
+                std.sys.Fs.write(rgba_path, rgba)?
+                let cmd_args: Vec<str> = Vec.new()
+                cmd_args.push("create")
+                cmd_args.push("--raw")
+                cmd_args.push("--width")
+                cmd_args.push("${SIZE}")
+                cmd_args.push("--height")
+                cmd_args.push("${SIZE}")
+                cmd_args.push("--format")
+                cmd_args.push("R8G8B8A8_UNORM")
+                cmd_args.push("--encode")
+                cmd_args.push("uastc")
+                cmd_args.push(rgba_path.clone())
+                cmd_args.push(ktx2_path)
+                let c = std.sys.Command {
+                    program: ktx.clone(),
+                    args: cmd_args,
+                    cwd: "",
+                    stdout: std.sys.Stream.Capture,
+                    stderr: std.sys.Stream.Capture,
+                    timeout_ns: 0,
+                }
+                let _ = std.sys.Process.run(c)?
+                std.sys.Fs.remove(rgba_path)?
+                std.sys.Stdio.write_out(done)?
+                continue(i + 1)
+            }
+        }
+
+        let base_rgba_path = "output/fixtures/bench_base.rgba"
+        let base_ktx2_path = "testdata/bench_base.ktx2"
+        let base_done = "wrote ${base_ktx2_path}\n"
+        let base_px = base_rgba()
+        std.sys.Fs.write(base_rgba_path, base_px)?
+        let cmd_args: Vec<str> = Vec.new()
+        cmd_args.push("create")
+        cmd_args.push("--raw")
+        cmd_args.push("--width")
+        cmd_args.push("${SIZE}")
+        cmd_args.push("--height")
+        cmd_args.push("${SIZE}")
+        cmd_args.push("--format")
+        cmd_args.push("R8G8B8A8_UNORM")
+        cmd_args.push("--encode")
+        cmd_args.push("uastc")
+        cmd_args.push(base_rgba_path.clone())
+        cmd_args.push(base_ktx2_path)
+        let c = std.sys.Command {
+            program: ktx,
+            args: cmd_args,
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let _ = std.sys.Process.run(c)?
+        std.sys.Fs.remove(base_rgba_path)?
+        std.sys.Stdio.write_out(base_done)?
+        0
+    }
+}
+
+test "spectrum gives 20 distinct colors at the wheel's hues" {
+
+    let c0 = spectrum(0)
+    assert ((c0 >> 16) & 0xFF) == 255 && (c0 & 0xFF) == 0
+    let c10 = spectrum(10)
+    assert ((c10 >> 16) & 0xFF) == 0 && ((c10 >> 8) & 0xFF) == 255 && (c10 & 0xFF) == 255
+
+    let dup = loop (i: u64 = 0, d: u64 = 0) {
+        if i >= 20 {
+            break d
+        } else {
+            let found = loop (j: u64 = 0, f: u64 = 0) {
+                if j >= i {
+                    break f
+                } else if spectrum(j) == spectrum(i) {
+                    break 1
+                } else {
+                    continue(j + 1, f)
+                }
+            }
+            continue(i + 1, d + found)
+        }
+    }
+    assert dup == 0
+}
+
+test "overlay_rgba paints exactly one cell" {
+    let px = overlay_rgba(7)
+    assert px.len() == SIZE * SIZE * 4
+
+    let rgb = spectrum(7)
+    let r = ((rgb >> 16) & 0xFF).to_u8()
+    let g = ((rgb >> 8) & 0xFF).to_u8()
+    let b = (rgb & 0xFF).to_u8()
+    let inside = px_at(px.view_of(), 830, 520)
+    assert inside[0] == r && inside[1] == g && inside[2] == b && inside[3] == 255
+    let outside = px_at(px.view_of(), 0, 0)
+    assert outside[0] == 0 && outside[1] == 0 && outside[2] == 0 && outside[3] == 0
+    let outside2 = px_at(px.view_of(), 1236, 520)
+    assert outside2[3] == 0
+}
+
+test "base_rgba is opaque gray at full size" {
+    let px = base_rgba()
+    assert px.len() == SIZE * SIZE * 4
+    assert px[0] == 128 && px[3] == 255
+}

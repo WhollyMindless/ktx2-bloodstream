@@ -1,0 +1,160 @@
+namespace ktx2bench
+
+priv fn ms(a: u64, b: u64) -> f64 { (b.wrapping_sub(a)).to_f64() / 1_000_000.0 }
+
+priv fn avg_ms(totals: Vec<u64>, runs: u64, stage: u64) -> f64 {
+    let sum = loop (i: u64 = 0, acc: u64 = 0) {
+        if i >= runs {
+            break acc
+        } else {
+            continue(i + 1, acc + totals[(i + 1) * 6 + stage])
+        }
+    }
+    (sum / runs).to_f64() / 1_000_000.0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    provide { ktx2tc.Transcoder } {
+        let args = std.os.args()
+        let runs: u64 = if args.len() >= 1 { std.num.parse_u64(args[0]) ?? 10 } else { 10 }
+        if runs == 0 {
+            std.sys.Stdio.write_out("error: runs must be at least 1\n") ?? ()
+            1
+        } else {
+            let base_path = "testdata/bench_base.ktx2"
+            let overlays: Vec<str> = Vec.new()
+            loop (i: u64 = 0) {
+                if i >= 20 {
+                    break
+                } else {
+                    let name = mkcolors.pad2(i)
+                    overlays.push("testdata/color_overlay_${name}.ktx2")
+                    continue(i + 1)
+                }
+            }
+            let counts: Vec<u64> = Vec.new()
+            counts.push(5)
+            counts.push(10)
+            counts.push(15)
+            counts.push(20)
+
+            let report = ""
+            report.push("ktx2bench — block-copy composite latency (BC3, ${mkcolors.SIZE}x${mkcolors.SIZE}, level 0)\n")
+            report.push("base: ${base_path}\n")
+            report.push("overlays: testdata/color_overlay_00..19.ktx2 (one spectrum color each; count N uses the first N)\n")
+            report.push("runs per count: ${runs} (+1 warmup)\n\n")
+            report.push("count | pipeline | per file | read | transcode | copy | container | disk   (ms)\n")
+
+            loop (c: u64 = 0) {
+                if c >= counts.len() {
+                    break
+                } else {
+                    let count = counts[c]
+
+                    let totals: Vec<u64> = Vec.new()
+                    let out_path = "output/composite_n${count}.ktx2"
+                    let png_path = "output/composite_n${count}.png"
+                    loop (run: u64 = 0) {
+                        if run > runs {
+                            break
+                        } else {
+                            let t0 = std.sys.Clock.now()
+
+                            let files: Vec<Vec<u8>> = Vec.new()
+                            let base_k = std.sys.Fs.read(base_path)?
+                            files.push(base_k)
+                            loop (i: u64 = 0) {
+                                if i >= count {
+                                    break
+                                } else {
+                                    let od = std.sys.Fs.read(overlays[i])?
+                                    files.push(od)
+                                    continue(i + 1)
+                                }
+                            }
+                            let read_ns = std.sys.Clock.now().wrapping_sub(t0)
+
+                            let t1 = std.sys.Clock.now()
+                            let bh = ktx2info.parse_header(files[0])?
+                            let cur = ktx2tc.transcode_level_fmt(files[0], 0, ktx2tc.FMT_BC3)?
+                            let base_tr_ns = std.sys.Clock.now().wrapping_sub(t1)
+
+                            let overs: Vec<Vec<u8>> = Vec.new()
+                            loop (i: u64 = 1) {
+                                if i >= files.len() {
+                                    break
+                                } else {
+                                    let oh = ktx2info.parse_header(files[i])?
+                                    if oh.pixel_width != bh.pixel_width || oh.pixel_height != bh.pixel_height {
+                                        fail std.Malformed { at: 0 }
+                                    }
+                                    let ob = ktx2tc.transcode_level_fmt(files[i], 0, ktx2tc.FMT_BC3)?
+                                    overs.push(ob)
+                                    continue(i + 1)
+                                }
+                            }
+                            let over_tr_ns = std.sys.Clock.now().wrapping_sub(t1).wrapping_sub(base_tr_ns)
+
+                            let t2 = std.sys.Clock.now()
+                            loop (i: u64 = 0) {
+                                if i >= overs.len() {
+                                    break
+                                } else {
+                                    let ob = overs[i]
+                                    cur = ktx2copy.block_copy_bc3(cur.view_of(), ob.view_of())?
+                                    continue(i + 1)
+                                }
+                            }
+                            let copy_ns = std.sys.Clock.now().wrapping_sub(t2)
+
+                            let t3 = std.sys.Clock.now()
+                            let out_ktx = ktx2info.write_ktx2(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, cur.view_of())?
+                            let container_ns = std.sys.Clock.now().wrapping_sub(t3)
+
+                            let t4 = std.sys.Clock.now()
+                            std.sys.Fs.write(out_path, out_ktx)?
+                            let disk_ns = std.sys.Clock.now().wrapping_sub(t4)
+                            let pipe_ns = read_ns.wrapping_add(base_tr_ns.wrapping_add(over_tr_ns)).wrapping_add(copy_ns).wrapping_add(container_ns)
+                            totals.push(read_ns)
+                            totals.push(base_tr_ns.wrapping_add(over_tr_ns))
+                            totals.push(copy_ns)
+                            totals.push(container_ns)
+                            totals.push(disk_ns)
+                            totals.push(pipe_ns)
+
+                            if run == runs {
+                                let rgba = png.bc3_to_rgba(cur.view_of(), bh.pixel_width, bh.pixel_height)?
+                                let pngf = png.png_encode(bh.pixel_width, bh.pixel_height, rgba.view_of())?
+                                std.sys.Fs.write(png_path, pngf)?
+                            }
+                            continue(run + 1)
+                        }
+                    }
+                    let pipe = avg_ms(totals, runs, 5)
+                    let per = pipe / count.to_f64()
+                    let line = "${count}     | ${pipe} | ${per} | ${avg_ms(totals, runs, 0)} | ${avg_ms(totals, runs, 1)} | ${avg_ms(totals, runs, 2)} | ${avg_ms(totals, runs, 3)} | ${avg_ms(totals, runs, 4)}\n"
+                    report.push(line)
+                    continue(c + 1)
+                }
+            }
+            report.push("\nartifacts: output/composite_n{5,10,15,20}.ktx2 + .png\n")
+            std.sys.write_text("output/bench_results.txt", report)?
+            std.sys.Stdio.write_out(report)?
+            0
+        }
+    }
+}
+
+test "composites overlays over a real base end to end" {
+    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+        let base = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let over = std.sys.Fs.read("testdata/red_checker.ktx2")?
+        let bh = ktx2info.parse_header(base)?
+        let cur = ktx2tc.transcode_level_fmt(base, 0, ktx2tc.FMT_BC3)?
+        let over_blocks = ktx2tc.transcode_level_fmt(over, 0, ktx2tc.FMT_BC3)?
+        let step = ktx2copy.block_copy_bc3(cur.view_of(), over_blocks.view_of())?
+        assert step.len() == 65536
+        let out = ktx2info.write_ktx2(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, step.view_of())?
+        assert ktx2info.has_identifier(out)
+    }
+}

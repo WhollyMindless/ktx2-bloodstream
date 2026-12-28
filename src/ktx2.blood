@@ -1,0 +1,388 @@
+namespace ktx2info
+
+priv fn id_byte(i: u64) -> u8 {
+    if i == 0 { 0xAB } else if i == 1 { 0x4B } else if i == 2 { 0x54 } else if i == 3 { 0x58 }
+    else if i == 4 { 0x20 } else if i == 5 { 0x32 } else if i == 6 { 0x30 } else if i == 7 { 0xBB }
+    else if i == 8 { 0x0D } else if i == 9 { 0x0A } else if i == 10 { 0x1A } else { 0x0A }
+}
+
+pub const HEADER_SIZE: u64 = 80
+
+pub const LEVEL_SIZE: u64 = 24
+
+pub struct Header {
+    vk_format: u64,
+    type_size: u64,
+    pixel_width: u64,
+    pixel_height: u64,
+    pixel_depth: u64,
+    layer_count: u64,
+    face_count: u64,
+    level_count: u64,
+    supercompression_scheme: u64,
+    dfd_byte_offset: u64,
+    dfd_byte_length: u64,
+    kvd_byte_offset: u64,
+    kvd_byte_length: u64,
+    sgd_byte_offset: u64,
+    sgd_byte_length: u64,
+}
+
+@derive(Copy)
+pub struct Level {
+    byte_offset: u64,
+    byte_length: u64,
+    uncompressed_byte_length: u64,
+}
+
+priv fn u32_at(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16) | (d[at + 3].to_u64() << 24)
+}
+
+priv fn u64_at(d: [u8], at: u64) -> u64 {
+    loop (i: u64 = 0, v: u64 = 0) {
+        if i >= 8 {
+            break v
+        } else {
+            continue(i + 1, v | (d[at + i].to_u64() << (i * 8)))
+        }
+    }
+}
+
+pub fn has_identifier(d: [u8]) -> bool {
+    if d.len() < 12 {
+        false
+    } else {
+        loop (i: u64 = 0) {
+            if i >= 12 { break true } else if d[i] != id_byte(i) { break false } else { continue(i + 1) }
+        }
+    }
+}
+
+pub fn parse_header(d: [u8]) -> Header fails { std.Malformed } {
+    if d.len() < HEADER_SIZE || !has_identifier(d) {
+        fail std.Malformed { at: 0 }
+    }
+    Header {
+        vk_format: u32_at(d, 12),
+        type_size: u32_at(d, 16),
+        pixel_width: u32_at(d, 20),
+        pixel_height: u32_at(d, 24),
+        pixel_depth: u32_at(d, 28),
+        layer_count: u32_at(d, 32),
+        face_count: u32_at(d, 36),
+        level_count: u32_at(d, 40),
+        supercompression_scheme: u32_at(d, 44),
+        dfd_byte_offset: u32_at(d, 48),
+        dfd_byte_length: u32_at(d, 52),
+        kvd_byte_offset: u32_at(d, 56),
+        kvd_byte_length: u32_at(d, 60),
+        sgd_byte_offset: u64_at(d, 64),
+        sgd_byte_length: u64_at(d, 72),
+    }
+}
+
+pub fn parse_levels(d: [u8], header: Header) -> Vec<Level> fails { std.Malformed } {
+    let need = HEADER_SIZE + header.level_count * LEVEL_SIZE
+    if d.len() < need {
+        fail std.Malformed { at: HEADER_SIZE }
+    }
+    let out = Vec.with_capacity(header.level_count)
+    for i in 0..header.level_count {
+        let at = HEADER_SIZE + i * LEVEL_SIZE
+        out.push(Level {
+            byte_offset: u64_at(d, at),
+            byte_length: u64_at(d, at + 8),
+            uncompressed_byte_length: u64_at(d, at + 16),
+        })
+    }
+    out
+}
+
+priv fn ss_name(scheme: u64) -> str {
+    if scheme == 0 { "none" } else if scheme == 1 { "basislz (ETC1S)" } else if scheme == 2 { "zstd" }
+    else if scheme == 3 { "deflate" } else { "unknown" }
+}
+
+pub fn describe(d: [u8]) -> str fails { std.Malformed } {
+    let h = parse_header(d)?
+    let levels = parse_levels(d, h)?
+    let s = ""
+    s.push("KTX2 header\n")
+    s.push("  dimensions: ")
+    s.push_u64(h.pixel_width)
+    s.push(" x ")
+    s.push_u64(h.pixel_height)
+    if h.pixel_depth > 0 {
+        s.push(" x ")
+        s.push_u64(h.pixel_depth)
+    }
+    s.push("\n")
+    s.push("  vk_format: ")
+    s.push_u64(h.vk_format)
+    s.push("   type_size: ")
+    s.push_u64(h.type_size)
+    s.push("\n  layers: ")
+    s.push_u64(h.layer_count)
+    s.push("   faces: ")
+    s.push_u64(h.face_count)
+    s.push("   levels: ")
+    s.push_u64(h.level_count)
+    s.push("\n  supercompression: ")
+    s.push_u64(h.supercompression_scheme)
+    s.push(" (")
+    s.push(ss_name(h.supercompression_scheme))
+    s.push(")\n")
+    s.push("  dfd: offset ")
+    s.push_u64(h.dfd_byte_offset)
+    s.push(" len ")
+    s.push_u64(h.dfd_byte_length)
+    s.push("\n  kvd: offset ")
+    s.push_u64(h.kvd_byte_offset)
+    s.push(" len ")
+    s.push_u64(h.kvd_byte_length)
+    s.push("\n  sgd: offset ")
+    s.push_u64(h.sgd_byte_offset)
+    s.push(" len ")
+    s.push_u64(h.sgd_byte_length)
+    s.push("\n  level index:\n")
+    for i in 0..levels.len() {
+        let lv = levels[i]
+        s.push("    level ")
+        s.push_u64(i)
+        s.push(": offset ")
+        s.push_u64(lv.byte_offset)
+        s.push("  bytes ")
+        s.push_u64(lv.byte_length)
+        s.push("  uncompressed ")
+        s.push_u64(lv.uncompressed_byte_length)
+        s.push("\n")
+    }
+    s
+}
+
+priv fn fake_ktx2(width: u64, height: u64, level_count: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    for i in 0..12 {
+        b.push(id_byte(i))
+    }
+    put_u32(mut b, 131)
+    put_u32(mut b, 16)
+    put_u32(mut b, width)
+    put_u32(mut b, height)
+    put_u32(mut b, 0)
+    put_u32(mut b, 0)
+    put_u32(mut b, 1)
+    put_u32(mut b, level_count)
+    put_u32(mut b, 2)
+    let after = HEADER_SIZE + level_count * LEVEL_SIZE
+    put_u32(mut b, after)
+    put_u32(mut b, 0)
+    put_u32(mut b, after)
+    put_u32(mut b, 0)
+    put_u64(mut b, 0)
+    put_u64(mut b, 0)
+    for i in 0..level_count {
+        put_u64(mut b, after + i * 4096)
+        put_u64(mut b, 4096 - i)
+        put_u64(mut b, 4096 - i)
+    }
+    b
+}
+
+priv fn put_u32(mut b: Vec<u8>, v: u64) {
+    b.push((v & 0xFF).to_u8())
+    b.push(((v >> 8) & 0xFF).to_u8())
+    b.push(((v >> 16) & 0xFF).to_u8())
+    b.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn put_u64(mut b: Vec<u8>, v: u64) {
+    put_u32(mut b, v & 0xFFFFFFFF)
+    put_u32(mut b, (v >> 32) & 0xFFFFFFFF)
+}
+
+pub const VK_BC3_UNORM_BLOCK: u64 = 137
+pub const VK_BC7_UNORM_BLOCK: u64 = 145
+
+const LEVEL_ALIGN: u64 = 16
+
+pub fn dfd_for(vk_format: u64) -> Vec<u8> fails { std.Malformed } {
+    if vk_format == VK_BC3_UNORM_BLOCK {
+
+        let b: Vec<u8> = Vec.new()
+        put_u64(mut b, 0x000000000000003c)
+        put_u64(mut b, 0x0001018200380002)
+        put_u64(mut b, 0x0000001000000303)
+        put_u64(mut b, 0x0f3f000000000000)
+        put_u64(mut b, 0x0000000000000000)
+        put_u64(mut b, 0x003f0040ffffffff)
+        put_u64(mut b, 0x0000000000000000)
+        put_u32(mut b, 0xffffffff)
+        b
+    } else if vk_format == VK_BC7_UNORM_BLOCK {
+
+        let b: Vec<u8> = Vec.new()
+        put_u64(mut b, 0x000000000000002c)
+        put_u64(mut b, 0x0001018600280002)
+        put_u64(mut b, 0x0000001000000303)
+        put_u64(mut b, 0x007f000000000000)
+        put_u64(mut b, 0x0000000000000000)
+        put_u32(mut b, 0xffffffff)
+        b
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+pub fn write_ktx2(vk_format: u64, pixel_width: u64, pixel_height: u64, level: [u8]) -> Vec<u8>
+        fails { std.Malformed } {
+    let dfd = dfd_for(vk_format)?
+    let dfd_offset: u64 = HEADER_SIZE + LEVEL_SIZE
+    let after_dfd = dfd_offset + dfd.len()
+    let data_offset = after_dfd + (LEVEL_ALIGN - (after_dfd % LEVEL_ALIGN)) % LEVEL_ALIGN
+    let b: Vec<u8> = Vec.with_capacity(data_offset + level.len())
+    for i in 0..12 {
+        b.push(id_byte(i))
+    }
+    put_u32(mut b, vk_format)
+    put_u32(mut b, 1)
+    put_u32(mut b, pixel_width)
+    put_u32(mut b, pixel_height)
+    put_u32(mut b, 0)
+    put_u32(mut b, 0)
+    put_u32(mut b, 1)
+    put_u32(mut b, 1)
+    put_u32(mut b, 0)
+    put_u32(mut b, dfd_offset)
+    put_u32(mut b, dfd.len())
+    put_u32(mut b, 0)
+    put_u32(mut b, 0)
+    put_u64(mut b, 0)
+    put_u64(mut b, 0)
+    put_u64(mut b, data_offset)
+    put_u64(mut b, level.len())
+    put_u64(mut b, level.len())
+    for i in 0..dfd.len() {
+        b.push(dfd[i])
+    }
+    loop (i: u64 = 0) {
+        if b.len() >= data_offset {
+            break
+        } else {
+            b.push(0)
+            continue(i + 1)
+        }
+    }
+    for i in 0..level.len() {
+        b.push(level[i])
+    }
+    b
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.write_out("usage: ktx2info <file.ktx2>\n") ?? ()
+        1
+    } else {
+        try {
+            let data = std.sys.Fs.read(args[0])?
+            std.sys.Stdio.write_out(describe(data)?)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.write_out("error: cannot read file\n") ?? ()
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.write_out("error: not a valid KTX2 file\n") ?? ()
+                1
+            },
+        }
+    }
+}
+
+test "reads little-endian u32 and u64" {
+    let b: Vec<u8> = Vec.new()
+    put_u32(mut b, 0x04030201)
+    put_u64(mut b, 0x0807060504030201)
+    assert u32_at(b, 0) == 0x04030201
+    assert u64_at(b, 4) == 0x0807060504030201
+}
+
+test "validates the identifier" {
+    let good = fake_ktx2(256, 256, 9)
+    assert has_identifier(good)
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(0x00)
+    assert has_identifier(bad) == false
+}
+
+test "parses header and level index" {
+    let f = fake_ktx2(1024, 1024, 11)
+    let h = parse_header(f)?
+    assert h.pixel_width == 1024
+    assert h.pixel_height == 1024
+    assert h.level_count == 11
+    assert h.face_count == 1
+    assert h.supercompression_scheme == 2
+    let levels = parse_levels(f, h)?
+    assert levels.len() == 11
+    assert levels[0].byte_length == 4096
+    assert levels[10].byte_length == 4096 - 10
+}
+
+test "describe mentions dimensions, levels and scheme" {
+    let f = fake_ktx2(256, 256, 9)
+    let s = describe(f)?
+    assert s.contains("256 x 256")
+    assert s.contains("levels: 9")
+    assert s.contains("zstd")
+}
+
+test "dfd_for captures the BC3 and BC7 descriptors" {
+    let bc3 = dfd_for(VK_BC3_UNORM_BLOCK)?
+    assert bc3.len() == 60
+    assert bc3[0] == 0x3c
+    let bc7 = dfd_for(VK_BC7_UNORM_BLOCK)?
+    assert bc7.len() == 44
+    assert bc7[0] == 0x2c
+    let bad = try { let _ = dfd_for(999)?; false } catch { std.Malformed { .. } => true }
+    assert bad
+}
+
+test "write_ktx2 round-trips through the parser" {
+    let level: Vec<u8> = Vec.filled(65536, 0xAB)
+    let f = write_ktx2(VK_BC3_UNORM_BLOCK, 256, 256, level)?
+    assert has_identifier(f)
+    let h = parse_header(f)?
+    assert h.vk_format == VK_BC3_UNORM_BLOCK
+    assert h.pixel_width == 256
+    assert h.pixel_height == 256
+    assert h.level_count == 1
+    assert h.face_count == 1
+    assert h.supercompression_scheme == 0
+    assert h.dfd_byte_offset == 104
+    assert h.dfd_byte_length == 60
+    assert h.kvd_byte_length == 0
+    assert h.sgd_byte_length == 0
+    let levels = parse_levels(f, h)?
+    assert levels[0].byte_offset == 176
+    assert levels[0].byte_length == 65536
+    assert levels[0].uncompressed_byte_length == 65536
+    assert f.len() == 176 + 65536
+
+    let off = levels[0].byte_offset
+    assert f[off] == 0xAB && f[off + 65535] == 0xAB
+}
+
+test "write_ktx2 pads BC7 level data to 16-byte alignment" {
+    let blocks: Vec<u8> = Vec.filled(4096, 1)
+    let f = write_ktx2(VK_BC7_UNORM_BLOCK, 64, 64, blocks)?
+    let h = parse_header(f)?
+    let levels = parse_levels(f, h)?
+    assert h.dfd_byte_length == 44
+    assert levels[0].byte_offset == 160
+    assert levels[0].byte_offset % 16 == 0
+}

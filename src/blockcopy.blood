@@ -1,0 +1,214 @@
+namespace ktx2copy
+
+pub fn bc3_block_opaque(block: [u8]) -> bool {
+    block[0] == 255 && block[1] == 255
+}
+
+pub fn block_copy_bc3(base: [u8], overlay: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if base.len() != overlay.len() || base.len() % 16 != 0 {
+        fail std.Malformed { at: 0 }
+    }
+    let n = base.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    loop (off: u64 = 0) {
+        if off >= n {
+            break
+        } else {
+            let opaque = bc3_block_opaque(overlay[off..off + 16])
+            for k in 0..16 {
+                out.push(if opaque { overlay[off + k] } else { base[off + k] })
+            }
+            continue(off + 16)
+        }
+    }
+    out
+}
+
+test "bc3_block_opaque reads the two alpha endpoints" {
+    let opaque: Vec<u8> = Vec.new()
+    for i in 0..16 { opaque.push(if i < 2 { 255 } else { 7 }) }
+    assert bc3_block_opaque(opaque)
+
+    let clear: Vec<u8> = Vec.new()
+    for i in 0..16 { clear.push(if i < 2 { 0 } else { 7 }) }
+    assert bc3_block_opaque(clear) == false
+
+    let half: Vec<u8> = Vec.new()
+    for i in 0..16 { half.push(if i == 0 { 255 } else if i == 1 { 0 } else { 7 }) }
+    assert bc3_block_opaque(half) == false
+}
+
+test "block_copy_bc3 takes overlay blocks where opaque, base elsewhere" {
+
+    let base: Vec<u8> = Vec.new()
+    for i in 0..32 { base.push(0xAA) }
+    let over: Vec<u8> = Vec.new()
+    for i in 0..32 {
+        if i < 16 {
+            over.push(if i < 2 { 255 } else { 0xBB })
+        } else {
+            over.push(if i < 18 { 0 } else { 0xCC })
+        }
+    }
+    let out = block_copy_bc3(base, over)?
+    assert out.len() == 32
+
+    assert out[0] == 255 && out[1] == 255 && out[2] == 0xBB
+
+    assert out[16] == 0xAA && out[17] == 0xAA && out[31] == 0xAA
+}
+
+test "block_copy_bc3 rejects mismatched or non-block lengths" {
+    let a: Vec<u8> = Vec.filled(16, 0)
+    let b: Vec<u8> = Vec.filled(32, 0)
+    let bad_mismatch = try { let _ = block_copy_bc3(a, b)?; false } catch { std.Malformed { .. } => true }
+    assert bad_mismatch
+    let c: Vec<u8> = Vec.filled(15, 0)
+    let d: Vec<u8> = Vec.filled(15, 0)
+    let bad_len = try { let _ = block_copy_bc3(c, d)?; false } catch { std.Malformed { .. } => true }
+    assert bad_len
+}
+
+test "block_copy_bc3 handles real transcode-sized blocks" {
+    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let blocks = ktx2tc.transcode_level_fmt(data, 0, ktx2tc.FMT_BC3)?
+        let out = block_copy_bc3(blocks.view_of(), blocks.view_of())?
+        assert out.len() == 65536
+    }
+}
+
+test "transcodes a zstd-supercompressed UASTC fixture" {
+
+    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+        let zstd_data = std.sys.Fs.read("testdata/test_uastc_zstd.ktx2")?
+        let plain_data = std.sys.Fs.read("testdata/test_uastc_nzstd.ktx2")?
+        let zstd_blocks = ktx2tc.transcode_level_fmt(zstd_data, 0, ktx2tc.FMT_BC3)?
+        let plain_blocks = ktx2tc.transcode_level_fmt(plain_data, 0, ktx2tc.FMT_BC3)?
+        assert zstd_blocks.len() == 65536
+        assert zstd_blocks.len() == plain_blocks.len()
+        let same = loop (i: u64 = 0) {
+            if i >= zstd_blocks.len() {
+                break true
+            } else if zstd_blocks[i] != plain_blocks[i] {
+                break false
+            } else {
+                continue(i + 1)
+            }
+        }
+        assert same
+    }
+}
+
+pub fn compose_bc3(base_ktx: [u8], overlay_ktx: [u8], level: u32) -> Vec<u8>
+        needs { ktx2tc.Transcoder } fails { std.Malformed } {
+    let bh = ktx2info.parse_header(base_ktx)?
+    let oh = ktx2info.parse_header(overlay_ktx)?
+    if bh.pixel_width != oh.pixel_width || bh.pixel_height != oh.pixel_height
+       || level.to_u64() >= bh.level_count || level.to_u64() >= oh.level_count {
+        fail std.Malformed { at: 0 }
+    }
+    let base_blocks = ktx2tc.transcode_level_fmt(base_ktx, level, ktx2tc.FMT_BC3)?
+    let over_blocks = ktx2tc.transcode_level_fmt(overlay_ktx, level, ktx2tc.FMT_BC3)?
+    block_copy_bc3(base_blocks.view_of(), over_blocks.view_of())?
+}
+
+priv fn ms(a: u64, b: u64) -> f64 { (b.wrapping_sub(a)).to_f64() / 1_000_000.0 }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    provide { ktx2tc.Transcoder } {
+        let args = std.os.args()
+        if args.len() < 3 {
+            std.sys.Stdio.write_out("usage: ktx2copy <base.ktx2> <overlay.ktx2> <out.ktx2> [level]\n") ?? ()
+            1
+        } else {
+            let level: u32 = if args.len() >= 4 { (std.num.parse_u64(args[3]) ?? 0).to_u32() } else { 0 }
+            let t0 = std.sys.Clock.now()
+            let base_ktx = std.sys.Fs.read(args[0])?
+            let over_ktx = std.sys.Fs.read(args[1])?
+            let t1 = std.sys.Clock.now()
+            let bh = ktx2info.parse_header(base_ktx)?
+            let warm_level = if bh.level_count > 0 { (bh.level_count - 1).to_u32() } else { 0 }
+            let tw0 = std.sys.Clock.now()
+            let _ = ktx2tc.transcode_level_fmt(base_ktx, warm_level, ktx2tc.FMT_BC3)?
+            let tw1 = std.sys.Clock.now()
+            let blocks = compose_bc3(base_ktx, over_ktx, level)?
+            let t2 = std.sys.Clock.now()
+            let out = ktx2info.write_ktx2(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, blocks.view_of())?
+            std.sys.Fs.write(args[2], out)?
+            let t3 = std.sys.Clock.now()
+            let report = "composed level=${level} -> ${out.len()} bytes (BC3 KTX2)\n"
+            let report = "${report}warmup (one-time init): ${ms(tw0, tw1)} ms\n"
+            let report = "${report}read: ${ms(t0, t1)} ms\n"
+            let report = "${report}compose (transcode x2 + block copy): ${ms(tw1, t2)} ms\n"
+            let report = "${report}write: ${ms(t2, t3)} ms\n"
+            std.sys.Stdio.write_out(report)?
+            0
+        }
+    }
+}
+
+test "compose_bc3 composites a real fixture end to end" {
+    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let out = compose_bc3(data, data, 0)?
+        assert out.len() == 65536
+    }
+}
+
+priv fn bc3_solid(c0: u32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    b.push(255); b.push(255)
+    b.push(0); b.push(0); b.push(0); b.push(0); b.push(0); b.push(0)
+    b.push((c0 & 0xFF).to_u8()); b.push(((c0 >> 8) & 0xFF).to_u8())
+    b.push((c0 & 0xFF).to_u8()); b.push(((c0 >> 8) & 0xFF).to_u8())
+    b.push(0); b.push(0); b.push(0); b.push(0)
+    b
+}
+
+priv fn bc3_clear() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    for k in 0..16 { b.push(0) }
+    b
+}
+
+test "checkerboard composite yields pure red and blue blocks" {
+
+    let cols: u64 = 16
+    let n_blocks: u64 = cols * cols
+    let red = bc3_solid(0xF800)
+    let blue = bc3_solid(0x001F)
+    let clear = bc3_clear()
+    let overlay: Vec<u8> = Vec.with_capacity(n_blocks * 16)
+    let base: Vec<u8> = Vec.with_capacity(n_blocks * 16)
+    loop (b: u64 = 0) {
+        if b >= n_blocks {
+            break
+        } else {
+            let red_square = ((b % cols) + (b / cols)) % 2 == 0
+            for k in 0..16 {
+                overlay.push(if red_square { red[k] } else { clear[k] })
+                base.push(if red_square { clear[k] } else { blue[k] })
+            }
+            continue(b + 1)
+        }
+    }
+    let out = block_copy_bc3(base, overlay)?
+    assert out.len() == n_blocks * 16
+
+    let bad = loop (b: u64 = 0, bad: u64 = 0) {
+        if b >= n_blocks {
+            break bad
+        } else {
+            let red_square = ((b % cols) + (b / cols)) % 2 == 0
+            let off = b * 16
+            let ok = if red_square {
+                out[off] == 255 && out[off + 1] == 255 && out[off + 9] == 0xF8
+            } else {
+                out[off] == 255 && out[off + 1] == 255 && out[off + 8] == 0x1F && out[off + 9] == 0x00
+            }
+            continue(b + 1, bad + (if ok { 0 } else { 1 }))
+        }
+    }
+    assert bad == 0
+}

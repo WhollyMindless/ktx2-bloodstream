@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>ktx2web bench</title></head>
+<body>
+<pre id="log"></pre>
+<script>
+
+const state = { mod: null, exports: null, mem: null };
+
+function heap8() { return new Uint8Array(state.mem.buffer); }
+function heapU32() { return new Uint32Array(state.mem.buffer); }
+function heapBig64() { return new BigUint64Array(state.mem.buffer); }
+
+function log(s) {
+  const el = document.getElementById('log');
+  el.textContent += s + '\n';
+  console.log(s);
+}
+
+window.initModule = async () => {
+  const imports = {
+    env: {
+      __assert_fail: () => { throw new Error('wasm assert failed'); },
+      _ZSt15get_new_handlerv: () => 0,
+
+      __cxa_guard_acquire: (g) => {
+        const u8 = new Uint8Array(state.mem.buffer, g, 1);
+        if (u8[0] !== 0) return 0;
+        u8[0] = 1;
+        return 1;
+      },
+      __cxa_guard_release: () => {},
+      _abort_js: () => { throw new Error('wasm abort'); },
+      emscripten_resize_heap: (requested) => {
+        const cur = state.mem.buffer.byteLength;
+        if (requested <= cur) return 1;
+        const pages = Math.ceil((requested - cur) / 65536);
+        const r = state.mem.grow(pages);
+        return r >= 0 ? 1 : 0;
+      },
+    },
+    wasi_snapshot_preview1: {
+      fd_close: () => 0,
+      fd_write: (fd, iovs, iovsLen, nwritten) => {
+
+        new DataView(state.mem.buffer).setUint32(nwritten, 0, true);
+        return 0;
+      },
+      fd_seek: () => 0,
+    },
+  };
+  const resp = await fetch('./ktx2web.wasm');
+  const bytes = await resp.arrayBuffer();
+  const { module, instance } = await WebAssembly.instantiate(bytes, imports);
+  state.mod = module;
+  state.exports = instance.exports;
+  state.mem = state.exports.memory;
+  state.exports.__wasm_call_ctors();
+  return {
+    memoryInitialMB: Math.round(state.mem.buffer.byteLength / 1048576),
+    exports: Object.keys(state.exports),
+  };
+};
+
+function alloc(n, align = 16) {
+  const p = state.exports.blood_alloc(n, align) >>> 0;
+  if (p === 0) throw new Error('blood_alloc failed for ' + n + ' bytes');
+  return p;
+}
+
+function bc3PixelAt(blocksOff, blocks, w, h, x, y) {
+  const bx = (x / 4) | 0, by = (y / 4) | 0;
+  const off = blocksOff + (by * (w / 4) + bx) * 16;
+  const c0 = blocks[off + 8] | (blocks[off + 9] << 8);
+  const c1 = blocks[off + 10] | (blocks[off + 11] << 8);
+  const exp = (c) => [((c >> 11) & 31) << 3 | ((c >> 11) & 31) >> 2,
+                      ((c >> 5) & 63) << 2 | ((c >> 5) & 63) >> 4,
+                      (c & 31) << 3 | (c & 31) >> 2];
+  return c0 > c1 ? exp(c0) : exp(c1);
+}
+
+function spectrum(i) {
+  const h = i * 18, sec = Math.floor(h / 60), t = h % 60, q = Math.floor((255 * t) / 60);
+  if (sec === 0) return [255, q, 0];
+  if (sec === 1) return [255 - q, 255, 0];
+  if (sec === 2) return [0, 255, q];
+  if (sec === 3) return [0, 255 - q, 255];
+  if (sec === 4) return [q, 0, 255];
+  return [255, 0, 255 - q];
+}
+
+function colX0(col) { let x = 0; for (let c = 0; c < col; c++) x += (c < 3 ? 412 : 408); return x; }
+function colWidth(col) { return col < 3 ? 412 : 408; }
+
+function verify(ptr, len, count) {
+  const u8 = heap8();
+  const dv = new DataView(state.mem.buffer);
+  const vk = dv.getUint32(ptr + 12, true);
+  const w = dv.getUint32(ptr + 20, true);
+  const h = dv.getUint32(ptr + 24, true);
+  if (vk !== 137 || w !== 2048 || h !== 2048) {
+    return { ok: false, why: `header vk=${vk} ${w}x${h}` };
+  }
+  const blocksOff = Number(dv.getBigUint64(ptr + 80, true));
+  const blocks = u8.subarray(ptr + blocksOff, ptr + blocksOff + (w / 4) * (h / 4) * 16);
+  let bad = 0;
+  const samples = [];
+  for (let i = 0; i < count; i++) {
+    const col = i % 5, row = Math.floor(i / 5);
+    const cx = colX0(col) + (colWidth(col) >> 1);
+    const cy = row * 512 + 256;
+    const got = bc3PixelAt(0, blocks, w, h, cx, cy);
+    const want = spectrum(i);
+    const dist = Math.max(Math.abs(got[0] - want[0]), Math.abs(got[1] - want[1]), Math.abs(got[2] - want[2]));
+    samples.push(dist);
+    if (dist > 48) bad++;
+  }
+  return { ok: bad === 0, bad, maxDist: Math.max(...samples) };
+}
+
+window.runBench = async (counts, runs) => {
+
+  const targetMB = 256;
+  const curMB = state.mem.buffer.byteLength / 1048576;
+  if (curMB < targetMB) state.mem.grow(Math.ceil((targetMB - curMB) * 1048576 / 65536));
+  const baseResp = await fetch('/testdata/bench_base.ktx2');
+  const baseBytes = new Uint8Array(await baseResp.arrayBuffer());
+  const ovBytes = [];
+  for (let i = 0; i < 20; i++) {
+    const r = await fetch(`/testdata/color_overlay_${String(i).padStart(2, '0')}.ktx2`);
+    ovBytes.push(new Uint8Array(await r.arrayBuffer()));
+  }
+  const results = [];
+  for (const count of counts) {
+
+    const basePtr = alloc(baseBytes.length);
+    let total = 0;
+    for (let i = 0; i < count; i++) total += ovBytes[i].length;
+    const ovPtr = alloc(total);
+    const tablePtr = alloc(count * 16);
+    const outCap = (2048 / 4) * (2048 / 4) * 16 + 8192;
+    const outPtr = alloc(outCap);
+    const h8 = heap8();
+    h8.set(baseBytes, basePtr);
+    const tb = heapBig64();
+    const tableOff = (tablePtr / 8) | 0;
+    let off = 0;
+    for (let i = 0; i < count; i++) {
+      h8.set(ovBytes[i], ovPtr + off);
+
+      tb[tableOff + i * 2] = BigInt(off);
+      tb[tableOff + i * 2 + 1] = BigInt(ovBytes[i].length);
+      off += ovBytes[i].length;
+    }
+
+    const call = () => state.exports.ktx2web_composite(
+      basePtr, baseBytes.length, ovPtr, total, count, tablePtr, count * 2, outPtr, outCap) >>> 0;
+    let written = call();
+    if (written === 0) throw new Error('composite failed (warmup) for count ' + count);
+    const times = [];
+    for (let r = 0; r < runs; r++) {
+      const t0 = performance.now();
+      written = call();
+      const t1 = performance.now();
+      if (written === 0) throw new Error('composite failed for count ' + count);
+      times.push(t1 - t0);
+    }
+    const v = verify(outPtr, written, count);
+    const avg = times.reduce((a, b) => a + b, 0) / times.length;
+    results.push({ count, avgMs: avg, perFileMs: avg / count, minMs: Math.min(...times), maxMs: Math.max(...times), written, verify: v });
+    log(`count ${count}: avg ${avg.toFixed(2)} ms  (${(avg / count).toFixed(2)} ms/file)  verify ${v.ok ? 'OK' : 'FAIL ' + JSON.stringify(v)}`);
+    state.exports.blood_free(basePtr, baseBytes.length);
+    state.exports.blood_free(ovPtr, total);
+    state.exports.blood_free(tablePtr, count * 16);
+    state.exports.blood_free(outPtr, outCap);
+  }
+  return results;
+};
+</script>
+</body>
+</html>
