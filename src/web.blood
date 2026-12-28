@@ -44,7 +44,7 @@ priv fn composite_inner(base: [u8], overlays: [u8], n: u32, table: [u64], mut ou
                 fail std.Malformed { at: 0 }
             }
             let ob = ktx2tc.transcode_level_fmt(ov, 0, ktx2tc.FMT_BC3)?
-            cur = ktx2copy.block_copy_bc3(cur.view_of(), ob.view_of())?
+            ktx2copy.block_copy_bc3_in_place(mut cur, ob.view_of())?
             continue(i + 1)
         }
     }

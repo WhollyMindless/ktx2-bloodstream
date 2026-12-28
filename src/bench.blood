@@ -101,7 +101,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
                                     break
                                 } else {
                                     let ob = overs[i]
-                                    cur = ktx2copy.block_copy_bc3(cur.view_of(), ob.view_of())?
+                                    ktx2copy.block_copy_bc3_in_place(mut cur, ob.view_of())?
                                     continue(i + 1)
                                 }
                             }

@@ -22,6 +22,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
 const COUNT = 20;
 const COMBOS = [5, 10, 15, 20];
+const RUNS = 5;
 const state = { exports: null, mem: null };
 let modulePromise = null;
 const status = document.getElementById('status');
@@ -57,7 +58,7 @@ async function initModule() {
       fd_seek: () => 0,
     },
   };
-  const response = await fetch('./ktx2web.wasm');
+  const response = await fetch('./ktx2web.wasm', { cache: 'no-store' });
   if (!response.ok) throw new Error(`WASM fetch failed: HTTP ${response.status}`);
   const bytes = await response.arrayBuffer();
   const { instance } = await WebAssembly.instantiate(bytes, imports);
@@ -90,7 +91,7 @@ function outputCapacity(bytes) {
   return Math.max(8192, Math.ceil(width / 4) * Math.ceil(height / 4) * 16 + 8192);
 }
 
-async function merge(baseBytes, overlayBytes, keepBytes = true) {
+async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS) {
   await ensureModule();
   const targetMB = 256;
   const curMB = state.mem.buffer.byteLength / 1048576;
@@ -100,6 +101,8 @@ async function merge(baseBytes, overlayBytes, keepBytes = true) {
 
   const count = overlayBytes.length;
   if (count === 0) throw new Error('merge requires at least one overlay');
+  if (!Number.isInteger(runs) || runs < 1) throw new Error('runs must be at least 1');
+  const prepareStart = performance.now();
   const total = overlayBytes.reduce((sum, bytes) => sum + bytes.length, 0);
   const allocations = [];
   const trackedAlloc = (n, align = 16) => {
@@ -125,18 +128,25 @@ async function merge(baseBytes, overlayBytes, keepBytes = true) {
       off += overlayBytes[i].length;
     }
 
-    const start = performance.now();
-    const written = state.exports.ktx2web_composite(
-      basePtr, baseBytes.length, ovPtr, total, count,
-      tablePtr, count * 2, outPtr, outCap) >>> 0;
-    const latencyMs = performance.now() - start;
-    if (written === 0) throw new Error('WASM composite returned 0');
+    const prepareMs = performance.now() - prepareStart;
+    const times = [];
+    let written = 0;
     let bytes = null;
-    if (keepBytes) {
-      bytes = new Uint8Array(written);
-      bytes.set(heap8().subarray(outPtr, outPtr + written));
+    for (let run = 0; run <= runs; run++) {
+      const start = performance.now();
+      written = state.exports.ktx2web_composite(
+        basePtr, baseBytes.length, ovPtr, total, count,
+        tablePtr, count * 2, outPtr, outCap) >>> 0;
+      const elapsed = performance.now() - start;
+      if (written === 0) throw new Error('WASM composite returned 0');
+      if (run > 0) times.push(elapsed);
+      if (run === runs && keepBytes) {
+        bytes = new Uint8Array(written);
+        bytes.set(heap8().subarray(outPtr, outPtr + written));
+      }
     }
-    return { bytes, written, latencyMs };
+    const latencyMs = times.reduce((sum, value) => sum + value, 0) / times.length;
+    return { bytes, written, latencyMs, prepareMs, totalMs: prepareMs + latencyMs, minMs: Math.min(...times), maxMs: Math.max(...times), runs };
   } finally {
     for (let i = allocations.length - 1; i >= 0; i--) {
       state.exports.blood_free(allocations[i][0], allocations[i][1]);
@@ -185,7 +195,7 @@ async function main() {
   for (const count of COMBOS) {
     status.textContent = `Merging combo: base + ${count} overlays…`;
     const result = await merge(base, overlays.slice(0, count), false);
-    combos.push({ count, written: result.written, latencyMs: result.latencyMs });
+    combos.push({ count, written: result.written, latencyMs: result.latencyMs, prepareMs: result.prepareMs, totalMs: result.totalMs, minMs: result.minMs, maxMs: result.maxMs, runs: result.runs });
   }
 
   status.textContent = 'Loading WASM textures into Three.js…';
@@ -230,14 +240,14 @@ async function main() {
 
   const formatMs = (value) => value < 0.01 ? '<0.01 ms' : `${value.toFixed(2)} ms`;
   const mapLines = [
-    `albedo (1 overlay): ${formatMs(albedoResult.latencyMs)}`,
-    `normal (1 overlay): ${formatMs(normalResult.latencyMs)}`,
-    `metallic/roughness (1 overlay): ${formatMs(metallicResult.latencyMs)}`,
+    `albedo (1 overlay, ${RUNS} runs): ${formatMs(albedoResult.latencyMs)} WASM avg`,
+    `normal (1 overlay, ${RUNS} runs): ${formatMs(normalResult.latencyMs)} WASM avg`,
+    `metallic/roughness (1 overlay, ${RUNS} runs): ${formatMs(metallicResult.latencyMs)} WASM avg`,
   ];
   const comboLines = combos.map(combo =>
-    `${combo.count} overlays: ${formatMs(combo.latencyMs)} (${combo.written} bytes)`);
+    `${combo.count} overlays: ${formatMs(combo.latencyMs)} WASM + ${formatMs(combo.prepareMs)} setup = ${formatMs(combo.totalMs)} total avg`);
   status.textContent = [
-    'PBR cube — all maps produced by WASM',
+    'PBR cube — 2048×2048 sources (4.0 MiB/file); all maps produced by WASM',
     ...mapLines,
     'Combo WASM merge latency:',
     ...comboLines,

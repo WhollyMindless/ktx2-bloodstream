@@ -24,6 +24,25 @@ pub fn block_copy_bc3(base: [u8], overlay: [u8]) -> Vec<u8> fails { std.Malforme
     out
 }
 
+pub fn block_copy_bc3_in_place(mut base: Vec<u8>, overlay: [u8]) fails { std.Malformed } {
+    if base.len() != overlay.len() || base.len() % 16 != 0 {
+        fail std.Malformed { at: 0 }
+    }
+    let n = base.len()
+    loop (off: u64 = 0) {
+        if off >= n {
+            break
+        } else {
+            if bc3_block_opaque(overlay[off..off + 16]) {
+                for k in 0..16 {
+                    base[off + k] = overlay[off + k]
+                }
+            }
+            continue(off + 16)
+        }
+    }
+}
+
 test "bc3_block_opaque reads the two alpha endpoints" {
     let opaque: Vec<u8> = Vec.new()
     for i in 0..16 { opaque.push(if i < 2 { 255 } else { 7 }) }
@@ -56,6 +75,15 @@ test "block_copy_bc3 takes overlay blocks where opaque, base elsewhere" {
     assert out[0] == 255 && out[1] == 255 && out[2] == 0xBB
 
     assert out[16] == 0xAA && out[17] == 0xAA && out[31] == 0xAA
+}
+
+test "block_copy_bc3_in_place replaces only opaque blocks" {
+    let base: Vec<u8> = Vec.filled(32, 0xAA)
+    let over: Vec<u8> = Vec.new()
+    for i in 0..32 { over.push(if i < 2 { 255 } else { 0xBB }) }
+    block_copy_bc3_in_place(mut base, over.view_of())?
+    assert base[0] == 255 && base[1] == 255 && base[2] == 0xBB
+    assert base[16] == 0xAA && base[31] == 0xAA
 }
 
 test "block_copy_bc3 rejects mismatched or non-block lengths" {
