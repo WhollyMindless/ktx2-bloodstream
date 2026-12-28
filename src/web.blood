@@ -156,3 +156,104 @@ priv fn composite_keyed_inner(base: [u8], overlays: [u8], n: u32, table: [u64], 
     }
     k.to_u32()
 }
+
+priv fn packed_pair(first: [u8], second: [u8]) -> (Vec<u8>, Vec<u64>) {
+    let data: Vec<u8> = Vec.new()
+    let table: Vec<u64> = Vec.new()
+    let first_off = data.len()
+    for i in 0..first.len() {
+        data.push(first[i])
+    }
+    table.push(first_off)
+    table.push(first.len())
+    let second_off = data.len()
+    for i in 0..second.len() {
+        data.push(second[i])
+    }
+    table.push(second_off)
+    table.push(second.len())
+    (data, table)
+}
+
+test "web composite matches sequential multi-overlay composition at every mip" {
+    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+        let base = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let lower = std.sys.Fs.read("testdata/mip_overlay.ktx2")?
+        let upper = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let bh = ktx2info.parse_header(base)?
+        let expected_levels = ktx2copy.compose_bc3_levels(base.view_of(), lower.view_of())?
+        for level in 0..expected_levels.len() {
+            let upper_blocks = ktx2tc.transcode_level_fmt(
+                upper.view_of(), level.to_u32(), ktx2tc.FMT_BC3)?
+            let cur = expected_levels[level].view_of().to_vec()
+            ktx2copy.block_copy_bc3_in_place(mut cur, upper_blocks.view_of())?
+            expected_levels[level] = cur
+        }
+        let expected = ktx2info.write_ktx2_levels(
+            ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, expected_levels)?
+        let (overlays, table) = packed_pair(lower.view_of(), upper.view_of())
+        let out: Vec<u8> = Vec.filled(expected.len(), 0)
+        let written = composite(
+            base.view_of(), overlays.view_of(), 2, table.view_of(), mut out.view_of_mut())
+        assert written.to_u64() == expected.len()
+        for i in 0..expected.len() {
+            assert out[i] == expected[i]
+        }
+    }
+}
+
+test "web keyed composite matches sequential multi-overlay composition at every mip" {
+    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+        let base = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let lower = std.sys.Fs.read("testdata/mip_overlay.ktx2")?
+        let upper = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let bh = ktx2info.parse_header(base)?
+        let key = 0x8080FF
+        let tolerance = 8
+        let expected_levels = ktx2copy.compose_bc3_keyed_levels(
+            base.view_of(), lower.view_of(), key, tolerance)?
+        for level in 0..expected_levels.len() {
+            let upper_blocks = ktx2tc.transcode_level_fmt(
+                upper.view_of(), level.to_u32(), ktx2tc.FMT_BC3)?
+            let upper_rgba = ktx2tc.transcode_level_fmt(
+                upper.view_of(), level.to_u32(), ktx2tc.FMT_RGBA32)?
+            let w0 = bh.pixel_width >> level
+            let h0 = bh.pixel_height >> level
+            let w = if w0 == 0 { 1 } else { w0 }
+            let h = if h0 == 0 { 1 } else { h0 }
+            let cur = expected_levels[level].view_of().to_vec()
+            ktx2copy.block_copy_bc3_in_place_keyed(
+                mut cur, upper_blocks.view_of(), upper_rgba.view_of(), w, h, key, tolerance)?
+            expected_levels[level] = cur
+        }
+        let expected = ktx2info.write_ktx2_levels(
+            ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, expected_levels)?
+        let (overlays, table) = packed_pair(lower.view_of(), upper.view_of())
+        let out: Vec<u8> = Vec.filled(expected.len(), 0)
+        let written = composite_keyed(
+            base.view_of(), overlays.view_of(), 2, table.view_of(), mut out.view_of_mut(),
+            key.to_u32(), tolerance.to_u32())
+        assert written.to_u64() == expected.len()
+        for i in 0..expected.len() {
+            assert out[i] == expected[i]
+        }
+    }
+}
+
+test "web composite rejects malformed tables and short output buffers" {
+    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+        let base = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let lower = std.sys.Fs.read("testdata/mip_overlay.ktx2")?
+        let (overlays, table) = packed_pair(lower.view_of(), lower.view_of())
+        let out: Vec<u8> = Vec.filled(1024, 0)
+        let bad_table = table.view_of().to_vec()
+        bad_table[0] = overlays.len() + 1
+        let bad = composite(
+            base.view_of(), overlays.view_of(), 2, bad_table.view_of(), mut out.view_of_mut())
+        assert bad == 0
+        let short: Vec<u8> = Vec.filled(1, 0)
+        let small = composite(
+            base.view_of(), overlays.view_of(), 2, table.view_of(), mut short.view_of_mut())
+        assert small == 0
+    }
+}

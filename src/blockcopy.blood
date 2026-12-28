@@ -573,55 +573,62 @@ test "resolved multi-overlay merge matches sequential merge at every mip" {
     }
 }
 
-test "resolved copy properties match sequential overlay priority" {
-    verify.property(seed: 123, trials: 200, name: "resolved-copy") { mut t =>
-        let count = t.uint_span(1, 4)
-        let base: Vec<u8> = Vec.new()
-        let first: Vec<u8> = Vec.new()
-        let second: Vec<u8> = Vec.new()
-        for b in 0..count {
-            let base_fill = t.draw<u8>()
-            let first_fill = t.draw<u8>()
-            let second_fill = t.draw<u8>()
-            let first_a0 = t.uint_span(0, 255)
-            let first_a1 = t.uint_span(0, 255)
-            let second_a0 = t.uint_span(0, 255)
-            let second_a1 = t.uint_span(0, 255)
-            let base_block: Vec<u8> = Vec.filled(16, base_fill)
-            let first_block: Vec<u8> = Vec.filled(16, first_fill)
-            let second_block: Vec<u8> = Vec.filled(16, second_fill)
-            first_block[0] = first_a0.to_u8()
-            first_block[1] = first_a1.to_u8()
-            second_block[0] = second_a0.to_u8()
-            second_block[1] = second_a1.to_u8()
-            for k in 0..16 {
-                base.push(base_block[k])
-                first.push(first_block[k])
-                second.push(second_block[k])
-            }
-        }
-        try {
-            let expected = base.view_of().to_vec()
-            block_copy_bc3_in_place(mut expected, first.view_of())?
-            block_copy_bc3_in_place(mut expected, second.view_of())?
-            let actual = base.view_of().to_vec()
-            let resolved: Vec<u8> = Vec.filled(count, 0)
-            let left = block_copy_bc3_resolved_in_place(
-                mut actual, second.view_of(), mut resolved, count)?
-            let _ = block_copy_bc3_resolved_in_place(
-                mut actual, first.view_of(), mut resolved, left)?
-            let same = loop (i: u64 = 0, same: bool = true) {
-                if i >= expected.len() || !same {
-                    break same
-                } else {
-                    continue(i + 1, same && actual[i] == expected[i])
-                }
-            }
-            same
-        } catch {
-            std.Malformed { .. } => false
-        }
+priv fn property_block(mut t: std.Tape) -> Vec<u8> {
+    let block: Vec<u8> = Vec.filled(16, t.draw<u8>())
+    let alpha = t.uint_span(0, 2)
+    block[0] = if alpha == 0 { 0 } else { 255 }
+    block[1] = if alpha == 1 { 255 } else { 0 }
+    block
+}
+
+priv fn property_overlay_case(mut t: std.Tape) -> Vec<Vec<u8>> {
+    let count = t.uint_span(2, 5)
+    let rows: Vec<Vec<u8>> = Vec.with_capacity(count)
+    for i in 0..count {
+        rows.push(property_block(mut t))
     }
+    rows
+}
+
+priv fn property_resolved_overlays(input: Vec<Vec<u8>>) -> Vec<u8> {
+    try {
+        let actual = input[0].view_of().to_vec()
+        let resolved: Vec<u8> = Vec.filled(actual.len() / 16, 0)
+        let _ = loop (i: u64 = input.len(), left: u64 = resolved.len()) {
+            if i <= 1 || left == 0 {
+                break left
+            } else {
+                let index = i - 1
+                let next = block_copy_bc3_resolved_in_place(
+                    mut actual, input[index].view_of(), mut resolved, left)?
+                continue(i - 1, next)
+            }
+        }
+        actual
+    } catch {
+        std.Malformed { .. } => []
+    }
+}
+
+priv fn property_sequential_overlays(input: Vec<Vec<u8>>) -> Vec<u8> {
+    try {
+        let expected = input[0].view_of().to_vec()
+        for i in 1..input.len() {
+            block_copy_bc3_in_place(mut expected, input[i].view_of())?
+        }
+        expected
+    } catch {
+        std.Malformed { .. } => []
+    }
+}
+
+test "resolved copy properties match sequential overlay priority" {
+    verify.compare<Vec<Vec<u8>>, Vec<u8>>(
+        .{ seed: 123, trials: 200, name: "resolved-copy" },
+        |mut t: std.Tape| -> Vec<Vec<u8>> { property_overlay_case(mut t) },
+        |input: Vec<Vec<u8>>| -> Vec<u8> { property_resolved_overlays(input) },
+        |input: Vec<Vec<u8>>| -> Vec<u8> { property_sequential_overlays(input) },
+    )
 }
 
 test "compose_bc3_keyed_levels matches single-level composition for every mip" {
@@ -641,6 +648,220 @@ test "compose_bc3_keyed_levels matches single-level composition for every mip" {
                 }
             }
             assert same
+        }
+    }
+}
+
+@derive(std.Eq, std.Show)
+priv struct KeyedPropertyCase {
+    base: Vec<u8>,
+    overlay: Vec<u8>,
+    rgba: Vec<u8>,
+    width: u64,
+    height: u64,
+    key: u64,
+    tolerance: u64,
+}
+
+priv fn property_blocks(mut t: std.Tape, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count * 16)
+    for b in 0..count {
+        let block = property_block(mut t)
+        for k in 0..16 {
+            out.push(block[k])
+        }
+    }
+    out
+}
+
+priv fn property_rgba(mut t: std.Tape, width: u64, height: u64) -> Vec<u8> {
+    let rgba: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for p in 0..width * height {
+        let mode = t.uint_span(0, 2)
+        if mode == 0 {
+            rgba.push(128); rgba.push(128); rgba.push(255); rgba.push(255)
+        } else if mode == 1 {
+            rgba.push(128); rgba.push(128); rgba.push(254); rgba.push(255)
+        } else {
+            rgba.push(0); rgba.push(0); rgba.push(0); rgba.push(255)
+        }
+    }
+    rgba
+}
+
+priv fn property_keyed_case(mut t: std.Tape) -> KeyedPropertyCase {
+    let width = t.uint_span(1, 8)
+    let height = t.uint_span(1, 8)
+    let blocks = ((width + 3) / 4) * ((height + 3) / 4)
+    let tolerance = t.uint_span(0, 4)
+    KeyedPropertyCase {
+        base: property_blocks(mut t, blocks),
+        overlay: property_blocks(mut t, blocks),
+        rgba: property_rgba(mut t, width, height),
+        width,
+        height,
+        key: 0x8080FF,
+        tolerance,
+    }
+}
+
+priv fn property_keyed_fast(input: KeyedPropertyCase) -> Vec<u8> {
+    try {
+        let out = input.base.view_of().to_vec()
+        block_copy_bc3_in_place_keyed(
+            mut out, input.overlay.view_of(), input.rgba.view_of(),
+            input.width, input.height, input.key, input.tolerance)?
+        out
+    } catch {
+        std.Malformed { .. } => []
+    }
+}
+
+priv fn property_keyed_oracle(input: KeyedPropertyCase) -> Vec<u8> {
+    let bx = (input.width + 3) / 4
+    let by = (input.height + 3) / 4
+    let kr = (input.key >> 16) & 0xFF
+    let kg = (input.key >> 8) & 0xFF
+    let kb = input.key & 0xFF
+    let key_block = bc3_key_block(input.key)
+    let out = input.base.view_of().to_vec()
+    for block in 0..bx * by {
+        let all_key = loop (p: u64 = 0, same: bool = true) {
+            if p >= 16 || !same {
+                break same
+            } else {
+                let x = (block % bx) * 4 + p % 4
+                let y = (block / bx) * 4 + p / 4
+                if x >= input.width || y >= input.height {
+                    continue(p + 1, same)
+                } else {
+                    let at = (y * input.width + x) * 4
+                    let r = input.rgba[at].to_u64()
+                    let g = input.rgba[at + 1].to_u64()
+                    let b = input.rgba[at + 2].to_u64()
+                    let rd = if r > kr { r - kr } else { kr - r }
+                    let gd = if g > kg { g - kg } else { kg - g }
+                    let bd = if b > kb { b - kb } else { kb - b }
+                    let matches = rd <= input.tolerance && gd <= input.tolerance && bd <= input.tolerance
+                    continue(p + 1, same && matches)
+                }
+            }
+        }
+        let off = block * 16
+        if !all_key && bc3_block_opaque(input.overlay[off..off + 16]) {
+            for k in 0..16 {
+                out[off + k] = input.overlay[off + k]
+            }
+        } else {
+            for k in 0..16 {
+                out[off + k] = key_block[k]
+            }
+        }
+    }
+    out
+}
+
+test "keyed copy properties match the pixel oracle including partial blocks" {
+    verify.compare<KeyedPropertyCase, Vec<u8>>(
+        .{ seed: 789, trials: 200, name: "keyed-copy" },
+        |mut t: std.Tape| -> KeyedPropertyCase { property_keyed_case(mut t) },
+        |input: KeyedPropertyCase| -> Vec<u8> { property_keyed_fast(input) },
+        |input: KeyedPropertyCase| -> Vec<u8> { property_keyed_oracle(input) },
+    )
+}
+
+test "keyed copy rejects malformed generated buffer lengths" {
+    verify.property(seed: 790, trials: 100, name: "keyed-malformed") { mut t =>
+        let width = t.uint_span(0, 8)
+        let height = t.uint_span(0, 8)
+        let bx = (width + 3) / 4
+        let by = (height + 3) / 4
+        let base_len = t.uint_span(0, bx * by * 16)
+        let overlay_len = t.uint_span(0, bx * by * 16)
+        let base: Vec<u8> = Vec.filled(base_len, 0)
+        let overlay: Vec<u8> = Vec.filled(overlay_len, 0)
+        let rgba: Vec<u8> = Vec.filled(width * height * 4 + 1, 0)
+        let failed = try {
+            block_copy_bc3_in_place_keyed(
+                mut base, overlay.view_of(), rgba.view_of(), width, height, 0x8080FF, 0)?
+            false
+        } catch {
+            std.Malformed { .. } => true
+        }
+        failed
+    }
+}
+
+@derive(std.Eq, std.Show)
+priv struct MipPropertyCase {
+    width: u64,
+    height: u64,
+    levels: u64,
+    base: Vec<Vec<u8>>,
+    overlays: Vec<Vec<u8>>,
+    rgba: Vec<Vec<u8>>,
+    key: u64,
+    tolerance: u64,
+}
+
+priv fn property_mip_case(mut t: std.Tape) -> MipPropertyCase {
+    let width = t.uint_span(1, 16)
+    let height = t.uint_span(1, 16)
+    let levels = t.uint_span(4, 6)
+    let tolerance = t.uint_span(0, 4)
+    let base: Vec<Vec<u8>> = Vec.new()
+    let overlays: Vec<Vec<u8>> = Vec.new()
+    let rgba: Vec<Vec<u8>> = Vec.new()
+    for level in 0..levels {
+        let w0 = width >> level
+        let h0 = height >> level
+        let w = if w0 == 0 { 1 } else { w0 }
+        let h = if h0 == 0 { 1 } else { h0 }
+        let blocks = ((w + 3) / 4) * ((h + 3) / 4)
+        base.push(property_blocks(mut t, blocks))
+        overlays.push(property_blocks(mut t, blocks))
+        rgba.push(property_rgba(mut t, w, h))
+    }
+    MipPropertyCase {
+        width,
+        height,
+        levels,
+        base,
+        overlays,
+        rgba,
+        key: 0x8080FF,
+        tolerance,
+    }
+}
+
+priv fn property_mip_level(input: MipPropertyCase, level: u64) -> KeyedPropertyCase {
+    let w0 = input.width >> level
+    let h0 = input.height >> level
+    let w = if w0 == 0 { 1 } else { w0 }
+    let h = if h0 == 0 { 1 } else { h0 }
+    KeyedPropertyCase {
+        base: input.base[level].view_of().to_vec(),
+        overlay: input.overlays[level].view_of().to_vec(),
+        rgba: input.rgba[level].view_of().to_vec(),
+        width: w,
+        height: h,
+        key: input.key,
+        tolerance: input.tolerance,
+    }
+}
+
+test "keyed mip chains preserve every level including sub-4x4 blocks" {
+    verify.property(seed: 791, trials: 100, name: "keyed-mip-chain") { mut t =>
+        let input = property_mip_case(mut t)
+        loop (level: u64 = 0, valid: bool = true) {
+            if level >= input.levels || !valid {
+                break valid
+            } else {
+                let level_input = property_mip_level(input, level)
+                let actual = property_keyed_fast(level_input)
+                let expected = property_keyed_oracle(level_input)
+                continue(level + 1, valid && actual == expected)
+            }
         }
     }
 }
