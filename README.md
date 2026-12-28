@@ -1,8 +1,10 @@
-# Blood Infusion
+# ktx2-bloodstream
 
-You can use this project to composite UV-aligned KTX2 textures without decoding them to RGBA or re-encoding the result. The current pipeline transcodes the base and overlay images to BC3 GPU blocks, copies each opaque overlay block over the base, and writes a single-level BC3 KTX2 file. It does not blend soft alpha edges; overlays must be block-aligned and opaque where they replace the base.
+`ktx2-bloodstream` is a Blood-language tool for fast runtime compositing of dozens of KTX2 textures. It transcodes base and overlay images to BC3 GPU blocks, merges opaque overlay blocks, and writes a single-level BC3 KTX2 file without decoding to RGBA or re-encoding the result. It does not blend soft alpha edges; overlays must be block-aligned and opaque where they replace the base.
 
-The repository contains the Blood sources, a small C ABI for the Basis Universal transcoder, native command-line tools, PNG export, and a browser benchmark. Third-party source, compiled libraries, binaries, and generated benchmark outputs are not committed.
+Keywords: KTX2, BC3, texture compositing, Blood, WebAssembly, GPU.
+
+The repository contains the Blood sources, a small C ABI for the Basis Universal transcoder, native command-line tools, PNG export, and a browser benchmark. Third-party source, compiled libraries, and generated benchmark outputs are ignored by default; the fixed WASM and texture inputs required by the Pages viewer are explicitly unignored for a future deployment commit.
 
 ## Requirements
 
@@ -95,7 +97,11 @@ Build the WebAssembly module and serve the repository root:
 python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-Open `http://127.0.0.1:8000/bench/three_viewer.html`. The page loads `bench/ktx2web.wasm` and calls `ktx2web_composite` for the albedo and metallic/roughness map pairs. Albedo uses `testdata/bench_base.ktx2` with all 20 `testdata/color_overlay_*.ktx2` overlays, producing the full color gradient. For the normal map, the page uses `ktx2web_composite_keyed` with `keyOn=0x8080FF` and tolerance `8`, combining the same base with the 2048×2048 `testdata/visual/normal_grid.ktx2` 5×4 ring-grid overlay; blank gaps become the normal-map purple. The left column decodes the three WASM-produced BC3 levels into flat canvases so you can inspect them without the cube lighting. The page applies those WASM-produced textures to a PBR cube with `KTX2Loader`, using `normalScale` set to `3` to make the ridges easy to see; it does not load precomposited output files. It also measures WASM merge latency for the three maps and for 5, 10, 15, and 20-overlay combinations. The pinned Three.js loader labels BC3 as DXT3, so the viewer corrects that to DXT5 before upload. The Three.js modules are loaded from jsDelivr, so the first view needs internet access.
+Open `http://127.0.0.1:8000/bench/three_viewer.html`. The page loads `bench/ktx2web.wasm` and calls `ktx2web_composite` for the albedo and metallic/roughness map pairs. Albedo uses `testdata/bench_base.ktx2` with all 20 `testdata/color_overlay_*.ktx2` overlays, producing the full color gradient. For the normal map, the page uses `ktx2web_composite_keyed` with `keyOn=0x8080FF` and tolerance `8`, combining the same base with the 2048×2048 `testdata/visual/normal_grid.ktx2` 5×4 ring-grid overlay; blank gaps become the normal-map purple. The metallic/roughness map uses the full-size 5×4 `testdata/visual/metallic_roughness_grid.ktx2` overlay, packed with ImageMagick: green is roughness (black at top-left to white at bottom-right), blue is metalness (white at top-left to black at bottom-right), and red/alpha are white. Three.js uses that same WASM-produced texture for `roughnessMap` (G) and `metalnessMap` (B). The left column decodes the three WASM-produced BC3 levels into flat canvases so you can inspect them without the cube lighting. The page applies those WASM-produced textures to a PBR cube with `KTX2Loader`, using `normalScale` set to `3` to make the ridges easy to see; it does not load precomposited output files. It also measures WASM merge latency for the three maps and for 5, 10, 15, and 20-overlay combinations. The pinned Three.js loader labels BC3 as DXT3, so the viewer corrects that to DXT5 before upload. Lighting uses a PMREM-filtered Venice Sunset HDR environment map and a material `envMapIntensity` of `2`, plus directional key, rim, and fill lights so reflections and specular changes remain visible as the cube rotates. The HDR and Three.js modules are loaded from jsDelivr, so the first view needs internet access.
+
+## GitHub Pages demo
+
+The planned fixed-input demo URL is [abogartz.github.io/ktx2-bloodstream/bench/three_viewer.html](https://abogartz.github.io/ktx2-bloodstream/bench/three_viewer.html). It becomes live after the repository is pushed and the Pages workflow runs. In GitHub, set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. The workflow in `.github/workflows/pages.yml` packages the viewer, WASM module, and fixed benchmark inputs; it does not rebuild or precomposite the textures.
 
 ## Repository contents
 
@@ -103,6 +109,6 @@ Open `http://127.0.0.1:8000/bench/three_viewer.html`. The page loads `bench/ktx2
 - `csrc/` contains the C ABI used by Blood.
 - `build/` contains the WebAssembly linker wrapper.
 - `bench/` contains the browser harness, visual regression runner, and native diagnostic programs.
-- `testdata/` contains the small test fixtures and known-good visual references; large generated benchmark fixtures are ignored.
+- `testdata/` contains the small test fixtures, known-good visual references, and fixed inputs used by the Pages viewer; other generated benchmark fixtures are ignored.
 
 Keep local names, email addresses, credentials, and private file metadata out of committed files. Use a repository-local, non-personal Git identity for local commits and review the staged diff before committing.

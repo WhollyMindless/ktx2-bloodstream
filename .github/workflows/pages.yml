@@ -1,0 +1,53 @@
+name: Deploy viewer to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check fixed viewer assets
+        run: |
+          set -eu
+          test -f bench/three_viewer.html
+          test -f bench/ktx2web.wasm
+          test -f testdata/bench_base.ktx2
+          for i in $(seq -w 0 19); do
+            test -f "testdata/color_overlay_${i}.ktx2"
+          done
+          test -f testdata/visual/normal_grid.ktx2
+          test -f testdata/visual/metallic_roughness_grid.ktx2
+      - name: Assemble static site
+        run: |
+          set -eu
+          rm -rf _pages
+          mkdir -p _pages/bench _pages/testdata/visual
+          cp bench/three_viewer.html bench/ktx2web.wasm _pages/bench/
+          cp testdata/bench_base.ktx2 testdata/color_overlay_*.ktx2 _pages/testdata/
+          cp testdata/visual/normal_grid.ktx2 testdata/visual/metallic_roughness_grid.ktx2 _pages/testdata/visual/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _pages
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

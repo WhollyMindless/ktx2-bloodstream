@@ -13,6 +13,8 @@ __pycache__/
 
 /testdata/bench_base.ktx2
 /testdata/color_overlay_*.ktx2
+!/testdata/bench_base.ktx2
+!/testdata/color_overlay_*.ktx2
 
 /ktx2bench
 /ktx2copy
@@ -21,4 +23,5 @@ __pycache__/
 /mkcolors
 
 /bench/*.wasm
+!/bench/ktx2web.wasm
 /bench/smoke_ktx2tc_fmt

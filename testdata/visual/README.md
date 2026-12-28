@@ -10,7 +10,7 @@ These 32×32 fixtures cover the current BC3 opaque-block compositor with block-a
 
 The reference PNGs were generated independently from the BC3 blocks produced by KTX-Software transcoding. The visual test compares decoded pixels, not compressed PNG bytes, so PNG encoder differences do not cause false failures.
 
-These fixtures exercise the default block-copy rules for all three roles. The viewer's normal-map path separately uses `keyOn=0x8080FF` and tolerance `8`; the fixtures do not define metallic/roughness channel processing. The viewer uses the full-size `normal_grid.ktx2` 2048×2048 5×4 ring-grid overlay with `../bench_base.ktx2`, and uses `../bench_base.ktx2` plus the 20 `../color_overlay_*.ktx2` files for albedo. Those full-size viewer inputs are not part of the 32×32 comparison suite.
+These fixtures exercise the default block-copy rules for all three roles. The viewer's normal-map path separately uses `keyOn=0x8080FF` and tolerance `8`; the fixtures do not define metallic/roughness channel processing. The viewer uses the full-size `normal_grid.ktx2` 2048×2048 5×4 ring-grid overlay with `../bench_base.ktx2`, and uses `../bench_base.ktx2` plus the 20 `../color_overlay_*.ktx2` files for albedo. Its metallic/roughness overlay is `metallic_roughness_grid.ktx2`, packed with ImageMagick: G is roughness (black to white), B is metalness (white to black), and R/A are white. Three.js reads G for `roughnessMap` and B for `metalnessMap`. Those full-size viewer inputs are not part of the 32×32 comparison suite.
 
 Run the comparisons from the repository root after building the native tools:
 
