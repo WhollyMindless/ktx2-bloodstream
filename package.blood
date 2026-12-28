@@ -6,4 +6,5 @@ Package {
         symbols: ["ktx2tc_*", "ktx2web_composite", "ktx2web_composite_keyed"]
         common: Link { libs: ["ktx2", "c++"], lib_dirs: ["lib"] }
     }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

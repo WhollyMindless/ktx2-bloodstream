@@ -1,6 +1,8 @@
 namespace ktx2copy
 
-pub fn bc3_block_opaque(block: [u8]) -> bool {
+pub fn bc3_block_opaque(block: [u8]) -> bool
+        requires block.len() >= 2
+        ensures { r => r == (block[0] == 255 && block[1] == 255) } {
     block[0] == 255 && block[1] == 255
 }
 
@@ -567,6 +569,57 @@ test "resolved multi-overlay merge matches sequential merge at every mip" {
                 }
             }
             assert same
+        }
+    }
+}
+
+test "resolved copy properties match sequential overlay priority" {
+    verify.property(seed: 123, trials: 200, name: "resolved-copy") { mut t =>
+        let count = t.uint_span(1, 4)
+        let base: Vec<u8> = Vec.new()
+        let first: Vec<u8> = Vec.new()
+        let second: Vec<u8> = Vec.new()
+        for b in 0..count {
+            let base_fill = t.draw<u8>()
+            let first_fill = t.draw<u8>()
+            let second_fill = t.draw<u8>()
+            let first_a0 = t.uint_span(0, 255)
+            let first_a1 = t.uint_span(0, 255)
+            let second_a0 = t.uint_span(0, 255)
+            let second_a1 = t.uint_span(0, 255)
+            let base_block: Vec<u8> = Vec.filled(16, base_fill)
+            let first_block: Vec<u8> = Vec.filled(16, first_fill)
+            let second_block: Vec<u8> = Vec.filled(16, second_fill)
+            first_block[0] = first_a0.to_u8()
+            first_block[1] = first_a1.to_u8()
+            second_block[0] = second_a0.to_u8()
+            second_block[1] = second_a1.to_u8()
+            for k in 0..16 {
+                base.push(base_block[k])
+                first.push(first_block[k])
+                second.push(second_block[k])
+            }
+        }
+        try {
+            let expected = base.view_of().to_vec()
+            block_copy_bc3_in_place(mut expected, first.view_of())?
+            block_copy_bc3_in_place(mut expected, second.view_of())?
+            let actual = base.view_of().to_vec()
+            let resolved: Vec<u8> = Vec.filled(count, 0)
+            let left = block_copy_bc3_resolved_in_place(
+                mut actual, second.view_of(), mut resolved, count)?
+            let _ = block_copy_bc3_resolved_in_place(
+                mut actual, first.view_of(), mut resolved, left)?
+            let same = loop (i: u64 = 0, same: bool = true) {
+                if i >= expected.len() || !same {
+                    break same
+                } else {
+                    continue(i + 1, same && actual[i] == expected[i])
+                }
+            }
+            same
+        } catch {
+            std.Malformed { .. } => false
         }
     }
 }

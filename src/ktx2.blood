@@ -429,6 +429,61 @@ test "write_ktx2 pads BC7 level data to 16-byte alignment" {
     assert levels[0].byte_offset % 16 == 0
 }
 
+test "KTX2 level writer properties round-trip generated chains" {
+    verify.property(seed: 456, trials: 200, name: "ktx2-level-writer") { mut t =>
+        let count = t.uint_span(1, 4)
+        let levels: Vec<Vec<u8>> = Vec.new()
+        for i in 0..count {
+            let len = t.uint_span(1, 4) * 16
+            let level: Vec<u8> = Vec.with_capacity(len)
+            for k in 0..len {
+                level.push(t.draw<u8>())
+            }
+            levels.push(level)
+        }
+        try {
+            let encoded = write_ktx2_levels(VK_BC3_UNORM_BLOCK, 256, 256, levels)?
+            let h = parse_header(encoded)?
+            if h.level_count != count {
+                false
+            } else {
+                let parsed = parse_levels(encoded, h)?
+                if parsed.len() != count {
+                    false
+                } else {
+                    let valid = loop (i: u64 = 0, valid: bool = true) {
+                        if i >= count || !valid {
+                            break valid
+                        } else {
+                            let lv = parsed[i]
+                            let original = levels[i]
+                            let bounds = lv.byte_offset <= encoded.len()
+                                && lv.byte_length <= encoded.len() - lv.byte_offset
+                            let same = if bounds {
+                                loop (j: u64 = 0, same: bool = true) {
+                                    if j >= original.len() || !same {
+                                        break same
+                                    } else {
+                                        continue(j + 1, same && encoded[lv.byte_offset + j] == original[j])
+                                    }
+                                }
+                            } else {
+                                false
+                            }
+                            continue(i + 1, valid && bounds && lv.byte_length == original.len()
+                                && lv.uncompressed_byte_length == original.len()
+                                && lv.byte_offset % 16 == 0 && same)
+                        }
+                    }
+                    valid
+                }
+            }
+        } catch {
+            std.Malformed { .. } => false
+        }
+    }
+}
+
 test "write_ktx2_levels round-trips every mip level" {
     let input: Vec<Vec<u8>> = Vec.new()
     input.push(Vec.filled(16, 0x11))
