@@ -7,7 +7,12 @@
 <style>
 body { margin: 0; background: #181818; color: white; font: 16px sans-serif; }
 #status { padding: 12px; white-space: pre-wrap; }
-canvas { display: block; width: min(90vmin, 768px); height: min(90vmin, 768px); margin: auto; }
+#viewer { display: flex; gap: 16px; align-items: flex-start; padding: 0 12px 12px; }
+#previews { display: flex; flex: 0 0 160px; flex-direction: column; gap: 12px; }
+.preview { margin: 0; }
+.preview canvas { display: block; width: 160px; height: 160px; image-rendering: pixelated; }
+.preview figcaption { padding-top: 4px; font-size: 13px; }
+#stage canvas { display: block; width: min(90vmin, 768px); height: min(90vmin, 768px); margin: auto; }
 </style>
 <script type="importmap">
 {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.182.0/examples/jsm/"}}
@@ -15,6 +20,10 @@ canvas { display: block; width: min(90vmin, 768px); height: min(90vmin, 768px); 
 </head>
 <body>
 <pre id="status">Loading WASM…</pre>
+<div id="viewer">
+  <aside id="previews" aria-label="Flat WASM-composited textures"></aside>
+  <main id="stage"></main>
+</div>
 <script type="module">
 import * as THREE from 'three';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
@@ -23,6 +32,8 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 const COUNT = 20;
 const COMBOS = [5, 10, 15, 20];
 const RUNS = 5;
+const NORMAL_KEY = 0x8080FF;
+const NORMAL_TOLERANCE = 8;
 const state = { exports: null, mem: null };
 let modulePromise = null;
 const status = document.getElementById('status');
@@ -84,6 +95,77 @@ async function fetchBytes(url) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
+// Decode the BC3 level directly so the previews show the WASM bytes, not a GPU approximation.
+function decodeBc3(ktx) {
+  const view = new DataView(ktx.buffer, ktx.byteOffset, ktx.byteLength);
+  if (view.getUint32(12, true) !== 137) throw new Error('preview requires BC3 KTX2 output');
+  const width = view.getUint32(20, true);
+  const height = view.getUint32(24, true);
+  const offset = view.getUint32(80, true) + view.getUint32(84, true) * 0x100000000;
+  const data = ktx.subarray(offset);
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  const color = (c) => [
+    ((c >>> 11) & 31) * 255 / 31,
+    ((c >>> 5) & 63) * 255 / 63,
+    (c & 31) * 255 / 31,
+  ];
+  const mix = (a, b, x, y) => a.map((v, i) => (v * x + b[i] * y) / (x + y));
+  for (let by = 0; by < height; by += 4) {
+    for (let bx = 0; bx < width; bx += 4) {
+      const block = (by / 4 * (width / 4) + bx / 4) * 16;
+      const c0 = data[block + 8] | data[block + 9] << 8;
+      const c1 = data[block + 10] | data[block + 11] << 8;
+      const colors = [color(c0), color(c1)];
+      colors.push(c0 > c1 ? mix(colors[0], colors[1], 2, 1) : mix(colors[0], colors[1], 1, 1));
+      colors.push(c0 > c1 ? mix(colors[0], colors[1], 1, 2) : [0, 0, 0]);
+      const colorBits = (data[block + 12] | data[block + 13] << 8 |
+        data[block + 14] << 16 | data[block + 15] << 24) >>> 0;
+      const a0 = data[block];
+      const a1 = data[block + 1];
+      const alphas = [a0, a1];
+      if (a0 > a1) {
+        for (let i = 1; i <= 6; i++) alphas.push((a0 * (7 - i) + a1 * i) / 7);
+      } else {
+        for (let i = 1; i <= 4; i++) alphas.push((a0 * (5 - i) + a1 * i) / 5);
+        alphas.push(0, 255);
+      }
+      const alphaBits = [0, 0];
+      for (let i = 0; i < 6; i++) alphaBits[i >> 2] |= data[block + 2 + i] << ((i & 3) * 8);
+      for (let p = 0; p < 16; p++) {
+        const x = bx + p % 4;
+        const y = by + Math.floor(p / 4);
+        if (x >= width || y >= height) continue;
+        const rgb = colors[(colorBits >>> (p * 2)) & 3];
+        const bit = p * 3;
+        const word = bit >> 5;
+        const shift = bit & 31;
+        let alphaIndex = (alphaBits[word] >>> shift) & 7;
+        if (shift > 29) alphaIndex |= (alphaBits[word + 1] << (32 - shift)) & 7;
+        const at = (y * width + x) * 4;
+        pixels[at] = rgb[0];
+        pixels[at + 1] = rgb[1];
+        pixels[at + 2] = rgb[2];
+        pixels[at + 3] = alphas[alphaIndex];
+      }
+    }
+  }
+  return { width, height, pixels };
+}
+
+function showPreview(label, bytes) {
+  const decoded = decodeBc3(bytes);
+  const canvas = document.createElement('canvas');
+  canvas.width = decoded.width;
+  canvas.height = decoded.height;
+  canvas.getContext('2d').putImageData(new ImageData(decoded.pixels, decoded.width, decoded.height), 0, 0);
+  const figure = document.createElement('figure');
+  figure.className = 'preview';
+  const caption = document.createElement('figcaption');
+  caption.textContent = label;
+  figure.append(canvas, caption);
+  document.getElementById('previews').appendChild(figure);
+}
+
 function outputCapacity(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const width = view.getUint32(20, true);
@@ -91,7 +173,7 @@ function outputCapacity(bytes) {
   return Math.max(8192, Math.ceil(width / 4) * Math.ceil(height / 4) * 16 + 8192);
 }
 
-async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS) {
+async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS, keyOn = null) {
   await ensureModule();
   const targetMB = 256;
   const curMB = state.mem.buffer.byteLength / 1048576;
@@ -129,14 +211,18 @@ async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS) {
     }
 
     const prepareMs = performance.now() - prepareStart;
+    const compositeName = keyOn === null ? 'ktx2web_composite' : 'ktx2web_composite_keyed';
+    const compositeArgs = [
+      basePtr, baseBytes.length, ovPtr, total, count,
+      tablePtr, count * 2, outPtr, outCap,
+    ];
+    if (keyOn !== null) compositeArgs.push(keyOn, NORMAL_TOLERANCE);
     const times = [];
     let written = 0;
     let bytes = null;
     for (let run = 0; run <= runs; run++) {
       const start = performance.now();
-      written = state.exports.ktx2web_composite(
-        basePtr, baseBytes.length, ovPtr, total, count,
-        tablePtr, count * 2, outPtr, outCap) >>> 0;
+      written = state.exports[compositeName](...compositeArgs) >>> 0;
       const elapsed = performance.now() - start;
       if (written === 0) throw new Error('WASM composite returned 0');
       if (run > 0) times.push(elapsed);
@@ -154,10 +240,17 @@ async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS) {
   }
 }
 
-async function mergeMap(name) {
+async function mergeMap(name, benchmark) {
+  if (name === 'albedo') {
+    return merge(benchmark.base, benchmark.overlays, true, RUNS);
+  }
+  if (name === 'normal') {
+    const overlay = await fetchBytes('../testdata/visual/normal_grid.ktx2');
+    return merge(benchmark.base, [overlay], true, RUNS, NORMAL_KEY);
+  }
   const base = await fetchBytes(`../testdata/visual/${name}_base.ktx2`);
   const overlay = await fetchBytes(`../testdata/visual/${name}_overlay.ktx2`);
-  return merge(base, [overlay]);
+  return merge(base, [overlay], true, RUNS);
 }
 
 async function loadBenchmarkInputs() {
@@ -171,6 +264,10 @@ async function makeTexture(loader, bytes, colorSpace) {
   const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
   try {
     const texture = await loader.loadAsync(url);
+    // Three.js r182 labels BC3 as DXT3; these WASM outputs are BC3/DXT5 blocks.
+    if (texture.format === THREE.RGBA_S3TC_DXT3_Format) {
+      texture.format = THREE.RGBA_S3TC_DXT5_Format;
+    }
     texture.colorSpace = colorSpace;
     texture.minFilter = THREE.LinearFilter;
     texture.magFilter = THREE.LinearFilter;
@@ -184,13 +281,18 @@ async function main() {
   status.textContent = 'Loading WASM…';
   await ensureModule();
 
-  status.textContent = 'Merging albedo, normal, and metallic/roughness with WASM…';
-  const albedoResult = await mergeMap('albedo');
-  const normalResult = await mergeMap('normal');
-  const metallicResult = await mergeMap('metallic_roughness');
-
   status.textContent = 'Loading 20-overlay benchmark fixtures…';
-  const { base, overlays } = await loadBenchmarkInputs();
+  const benchmark = await loadBenchmarkInputs();
+
+  status.textContent = 'Merging albedo, normal, and metallic/roughness with WASM…';
+  const albedoResult = await mergeMap('albedo', benchmark);
+  const normalResult = await mergeMap('normal', benchmark);
+  const metallicResult = await mergeMap('metallic_roughness', benchmark);
+  showPreview('albedo · WASM', albedoResult.bytes);
+  showPreview('normal · WASM', normalResult.bytes);
+  showPreview('metallic / roughness · WASM', metallicResult.bytes);
+
+  const { base, overlays } = benchmark;
   const combos = [];
   for (const count of COMBOS) {
     status.textContent = `Merging combo: base + ${count} overlays…`;
@@ -202,7 +304,7 @@ async function main() {
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setSize(768, 768);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  document.body.appendChild(renderer.domElement);
+  document.getElementById('stage').appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x181818);
@@ -229,6 +331,7 @@ async function main() {
     roughnessMap: metallicRoughness,
     metalness: 1,
     roughness: 1,
+    normalScale: new THREE.Vector2(3, 3),
   });
   const cube = new THREE.Mesh(new THREE.BoxGeometry(1.6, 1.6, 1.6), material);
   cube.rotation.set(0.2, 0.5, 0);
@@ -240,14 +343,14 @@ async function main() {
 
   const formatMs = (value) => value < 0.01 ? '<0.01 ms' : `${value.toFixed(2)} ms`;
   const mapLines = [
-    `albedo (1 overlay, ${RUNS} runs): ${formatMs(albedoResult.latencyMs)} WASM avg`,
-    `normal (1 overlay, ${RUNS} runs): ${formatMs(normalResult.latencyMs)} WASM avg`,
+    `albedo (20 overlays, ${RUNS} runs): ${formatMs(albedoResult.latencyMs)} WASM avg`,
+    `normal keyOn=0x8080FF (1 overlay, ${RUNS} runs): ${formatMs(normalResult.latencyMs)} WASM avg`,
     `metallic/roughness (1 overlay, ${RUNS} runs): ${formatMs(metallicResult.latencyMs)} WASM avg`,
   ];
   const comboLines = combos.map(combo =>
     `${combo.count} overlays: ${formatMs(combo.latencyMs)} WASM + ${formatMs(combo.prepareMs)} setup = ${formatMs(combo.totalMs)} total avg`);
   status.textContent = [
-    'PBR cube — 2048×2048 sources (4.0 MiB/file); all maps produced by WASM',
+    'PBR cube — all maps produced by WASM; combo sources are 2048×2048',
     ...mapLines,
     'Combo WASM merge latency:',
     ...comboLines,
@@ -257,10 +360,14 @@ async function main() {
     maps: {
       albedo: albedoResult.latencyMs,
       normal: normalResult.latencyMs,
+      normalKey: NORMAL_KEY,
+      normalTolerance: NORMAL_TOLERANCE,
       metallicRoughness: metallicResult.latencyMs,
     },
     combos,
     format: albedo.format,
+    normalFormat: normal.format,
+    normalColorSpace: normal.colorSpace,
   };
   window.wasmViewerReady = true;
 

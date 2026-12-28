@@ -43,6 +43,90 @@ pub fn block_copy_bc3_in_place(mut base: Vec<u8>, overlay: [u8]) fails { std.Mal
     }
 }
 
+priv fn channel_matches(a: u8, b: u64, tolerance: u64) -> bool {
+    let av = a.to_u64()
+    if av > b { av - b <= tolerance } else { b - av <= tolerance }
+}
+
+priv fn hex_digit(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { (c - 48).to_u64() }
+    else if c >= 65 && c <= 70 { (c - 65 + 10).to_u64() }
+    else if c >= 97 && c <= 102 { (c - 97 + 10).to_u64() }
+    else { 255 }
+}
+
+pub fn parse_hex_color(s: str) -> u64 {
+    let start = if s.len() >= 2 && s.byte(0) == 48 && (s.byte(1) == 120 || s.byte(1) == 88) { 2 } else { 0 }
+    loop (i: u64 = start, value: u64 = 0) {
+        if i >= s.len() {
+            break value
+        } else {
+            let d = hex_digit(s.byte(i))
+            if d > 15 { break 0 } else { continue(i + 1, value * 16 + d) }
+        }
+    }
+}
+
+priv fn bc3_key_block(key: u64) -> Vec<u8> {
+    let r = ((key >> 16) & 0xFF) >> 3
+    let g = ((key >> 8) & 0xFF) >> 2
+    let b = (key & 0xFF) >> 3
+    let c0 = (r << 11) | (g << 5) | b
+    let out: Vec<u8> = Vec.with_capacity(16)
+    out.push(255); out.push(255)
+    for k in 0..6 { out.push(0) }
+    out.push((c0 & 0xFF).to_u8()); out.push(((c0 >> 8) & 0xFF).to_u8())
+    out.push((c0 & 0xFF).to_u8()); out.push(((c0 >> 8) & 0xFF).to_u8())
+    for k in 0..4 { out.push(0) }
+    out
+}
+
+pub fn block_copy_bc3_in_place_keyed(
+        mut base: Vec<u8>, overlay: [u8], rgba: [u8],
+        width: u64, height: u64, key: u64, tolerance: u64) fails { std.Malformed } {
+    if base.len() != overlay.len() || base.len() % 16 != 0
+       || width == 0 || height == 0 || width % 4 != 0 || height % 4 != 0
+       || rgba.len() != width * height * 4 {
+        fail std.Malformed { at: 0 }
+    }
+    let bx = width / 4
+    let by = height / 4
+    let kr = (key >> 16) & 0xFF
+    let kg = (key >> 8) & 0xFF
+    let kb = key & 0xFF
+    let key_block = bc3_key_block(key)
+    loop (block: u64 = 0) {
+        if block >= bx * by {
+            break
+        } else {
+            let all_key = loop (p: u64 = 0, same: bool = true) {
+                if p >= 16 || !same {
+                    break same
+                } else {
+                    let x = (block % bx) * 4 + p % 4
+                    let y = (block / bx) * 4 + p / 4
+                    let at = (y * width + x) * 4
+                    let matches = channel_matches(rgba[at], kr, tolerance)
+                               && channel_matches(rgba[at + 1], kg, tolerance)
+                               && channel_matches(rgba[at + 2], kb, tolerance)
+                    continue(p + 1, same && matches)
+                }
+            }
+            let off = block * 16
+            if !all_key && bc3_block_opaque(overlay[off..off + 16]) {
+                for k in 0..16 {
+                    base[off + k] = overlay[off + k]
+                }
+            } else {
+                for k in 0..16 {
+                    base[off + k] = key_block[k]
+                }
+            }
+            continue(block + 1)
+        }
+    }
+}
+
 test "bc3_block_opaque reads the two alpha endpoints" {
     let opaque: Vec<u8> = Vec.new()
     for i in 0..16 { opaque.push(if i < 2 { 255 } else { 7 }) }
@@ -141,16 +225,38 @@ pub fn compose_bc3(base_ktx: [u8], overlay_ktx: [u8], level: u32) -> Vec<u8>
     block_copy_bc3(base_blocks.view_of(), over_blocks.view_of())?
 }
 
+pub fn compose_bc3_keyed(base_ktx: [u8], overlay_ktx: [u8], level: u32,
+        key: u64, tolerance: u64) -> Vec<u8>
+        needs { ktx2tc.Transcoder } fails { std.Malformed } {
+    let bh = ktx2info.parse_header(base_ktx)?
+    let oh = ktx2info.parse_header(overlay_ktx)?
+    if bh.pixel_width != oh.pixel_width || bh.pixel_height != oh.pixel_height
+       || level.to_u64() >= bh.level_count || level.to_u64() >= oh.level_count {
+        fail std.Malformed { at: 0 }
+    }
+    let base_blocks = ktx2tc.transcode_level_fmt(base_ktx, level, ktx2tc.FMT_BC3)?
+    let over_blocks = ktx2tc.transcode_level_fmt(overlay_ktx, level, ktx2tc.FMT_BC3)?
+    let over_rgba = ktx2tc.transcode_level_fmt(overlay_ktx, level, ktx2tc.FMT_RGBA32)?
+    let w0 = bh.pixel_width >> level
+    let h0 = bh.pixel_height >> level
+    let w = if w0 == 0 { 1 } else { w0 }
+    let h = if h0 == 0 { 1 } else { h0 }
+    block_copy_bc3_in_place_keyed(mut base_blocks, over_blocks.view_of(), over_rgba.view_of(), w, h, key, tolerance)?
+    base_blocks
+}
+
 priv fn ms(a: u64, b: u64) -> f64 { (b.wrapping_sub(a)).to_f64() / 1_000_000.0 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     provide { ktx2tc.Transcoder } {
         let args = std.os.args()
         if args.len() < 3 {
-            std.sys.Stdio.write_out("usage: ktx2copy <base.ktx2> <overlay.ktx2> <out.ktx2> [level]\n") ?? ()
+            std.sys.Stdio.write_out("usage: ktx2copy <base.ktx2> <overlay.ktx2> <out.ktx2> [level] [keyOn] [tolerance]\n") ?? ()
             1
         } else {
             let level: u32 = if args.len() >= 4 { (std.num.parse_u64(args[3]) ?? 0).to_u32() } else { 0 }
+            let key = if args.len() >= 5 { parse_hex_color(args[4]) } else { 0 }
+            let tolerance = if args.len() >= 6 { std.num.parse_u64(args[5]) ?? 0 } else { 0 }
             let t0 = std.sys.Clock.now()
             let base_ktx = std.sys.Fs.read(args[0])?
             let over_ktx = std.sys.Fs.read(args[1])?
@@ -160,7 +266,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             let tw0 = std.sys.Clock.now()
             let _ = ktx2tc.transcode_level_fmt(base_ktx, warm_level, ktx2tc.FMT_BC3)?
             let tw1 = std.sys.Clock.now()
-            let blocks = compose_bc3(base_ktx, over_ktx, level)?
+            let blocks = if args.len() >= 5 {
+                compose_bc3_keyed(base_ktx, over_ktx, level, key, tolerance)?
+            } else {
+                compose_bc3(base_ktx, over_ktx, level)?
+            }
             let t2 = std.sys.Clock.now()
             let out = ktx2info.write_ktx2(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, blocks.view_of())?
             std.sys.Fs.write(args[2], out)?
@@ -198,6 +308,36 @@ priv fn bc3_clear() -> Vec<u8> {
     let b: Vec<u8> = Vec.new()
     for k in 0..16 { b.push(0) }
     b
+}
+
+test "keyed copy fills all-purple blocks and copies mixed blocks" {
+    let base: Vec<u8> = Vec.filled(48, 0xAA)
+    let overlay: Vec<u8> = Vec.new()
+    for b in 0..3 {
+        let block = bc3_solid(0xF800)
+        for k in 0..16 { overlay.push(block[k]) }
+    }
+    let rgba: Vec<u8> = Vec.new()
+    for y in 0..4 {
+        for x in 0..12 {
+            let block = x / 4
+            let red = block == 1 || (block == 2 && x == 8 && y == 0)
+            if red {
+                rgba.push(255); rgba.push(0); rgba.push(0); rgba.push(255)
+            } else {
+                rgba.push(128); rgba.push(128); rgba.push(255); rgba.push(255)
+            }
+        }
+    }
+    block_copy_bc3_in_place_keyed(mut base, overlay.view_of(), rgba.view_of(), 12, 4, 0x8080FF, 0)?
+    assert base[0] == 255 && base[1] == 255 && base[8] == 0x1F && base[9] == 0x84
+    assert base[16] == 255 && base[17] == 255 && base[25] == 0xF8
+    assert base[32] == 255 && base[33] == 255 && base[41] == 0xF8
+}
+
+test "hex color parser accepts a 0x prefix" {
+    assert parse_hex_color("0x8080FF") == 0x8080FF
+    assert parse_hex_color("8080ff") == 0x8080FF
 }
 
 test "checkerboard composite yields pure red and blue blocks" {

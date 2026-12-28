@@ -43,7 +43,7 @@ python3 bench/visual_test.py
 
 The suite composites 32×32 albedo, normal, and metallic/roughness fixtures and compares decoded RGBA pixels with the known-good PNGs in `testdata/visual/`. It checks every pixel, reports the first mismatch, and exits nonzero on failure. Actual outputs are written to `output/visual/`.
 
-These cases verify the current BC3 opaque-block copy behavior for all three texture roles. Normal maps and metallic/roughness maps do not have special purple-keyed or channel-specific compositing behavior.
+These cases verify the default BC3 opaque-block copy behavior for all three texture roles. The viewer separately enables the explicit purple key for normal maps; metallic/roughness keeps the default behavior.
 
 ## Command-line tools
 
@@ -60,7 +60,7 @@ Composite two images and export the result as a PNG:
 ./ktx2png output/composite.ktx2 output/composite.png
 ```
 
-`ktx2copy` accepts an optional final mip level. The output is BC3, so the input dimensions and block layout must match.
+`ktx2copy` accepts an optional final mip level. To fill blank normal-map gaps with a key color, append `keyOn` and a channel tolerance, for example `./ktx2copy base.ktx2 overlay.ktx2 output/normal.ktx2 0 0x8080FF 8`. The output is BC3, so the input dimensions and block layout must match.
 
 ## Benchmark fixtures and native benchmark
 
@@ -95,7 +95,7 @@ Build the WebAssembly module and serve the repository root:
 python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-Open `http://127.0.0.1:8000/bench/three_viewer.html`. The page loads `bench/ktx2web.wasm` and calls `ktx2web_composite` for the albedo, normal, and metallic/roughness map pairs. It applies those WASM-produced textures to a PBR cube with `KTX2Loader`; it does not load precomposited output files. The page also measures WASM merge latency for the three maps and for 5, 10, 15, and 20-overlay combinations. The Three.js modules are loaded from jsDelivr, so the first view needs internet access.
+Open `http://127.0.0.1:8000/bench/three_viewer.html`. The page loads `bench/ktx2web.wasm` and calls `ktx2web_composite` for the albedo and metallic/roughness map pairs. Albedo uses `testdata/bench_base.ktx2` with all 20 `testdata/color_overlay_*.ktx2` overlays, producing the full color gradient. For the normal map, the page uses `ktx2web_composite_keyed` with `keyOn=0x8080FF` and tolerance `8`, combining the same base with the 2048×2048 `testdata/visual/normal_grid.ktx2` 5×4 ring-grid overlay; blank gaps become the normal-map purple. The left column decodes the three WASM-produced BC3 levels into flat canvases so you can inspect them without the cube lighting. The page applies those WASM-produced textures to a PBR cube with `KTX2Loader`, using `normalScale` set to `3` to make the ridges easy to see; it does not load precomposited output files. It also measures WASM merge latency for the three maps and for 5, 10, 15, and 20-overlay combinations. The pinned Three.js loader labels BC3 as DXT3, so the viewer corrects that to DXT5 before upload. The Three.js modules are loaded from jsDelivr, so the first view needs internet access.
 
 ## Repository contents
 
