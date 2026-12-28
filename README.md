@@ -8,7 +8,7 @@ The repository contains the Blood sources, a small C ABI for the Basis Universal
 
 You need the Blood compiler, a C++17 compiler, and the Basis Universal source tree at `vendor/basis_universal`. The native build uses `clang` and `clang++` from `PATH`.
 
-Use `blood` on `PATH`, or set `BLOOD` to the compiler executable. You need the KTX-Software `ktx` tool only to regenerate the large benchmark fixtures. Emscripten is needed for the browser module, and Playwright is needed to run that benchmark in Chromium.
+Use `blood` on `PATH`, or set `BLOOD` to the compiler executable. You need the KTX-Software `ktx` tool only to regenerate the large benchmark fixtures. Emscripten is needed for the browser module, and Playwright is needed to run that benchmark in Chromium. Python 3 is needed only for the visual regression runner; it uses the standard library.
 
 ## Build and test
 
@@ -32,6 +32,18 @@ blood check
 ```
 
 The small fixtures under `testdata/` are included so the tests can run without generating the benchmark images.
+
+## Visual regression tests
+
+After building `ktx2copy` and `ktx2png`, run:
+
+```sh
+python3 bench/visual_test.py
+```
+
+The suite composites 32×32 albedo, normal, and metallic/roughness fixtures and compares decoded RGBA pixels with the known-good PNGs in `testdata/visual/`. It checks every pixel, reports the first mismatch, and exits nonzero on failure. Actual outputs are written to `output/visual/`.
+
+These cases verify the current BC3 opaque-block copy behavior for all three texture roles. Normal maps and metallic/roughness maps do not have special purple-keyed or channel-specific compositing behavior.
 
 ## Command-line tools
 
@@ -74,12 +86,23 @@ The script starts a local HTTP server, so no manual web server is needed. If Pla
 
 For a different Emscripten installation, set `EMSCRIPTEN_LLVM` to its LLVM `bin` directory. The linker wrapper also accepts `EMSCRIPTEN_SYSROOT` for the wasm32 library directory, and `build_ktx2_wasm.sh` accepts `LLVM_AR`.
 
+## WASM + Three.js viewer
+
+Build the WebAssembly module and serve the repository root:
+
+```sh
+./build_web_wasm.sh
+python3 -m http.server 8000 --bind 127.0.0.1
+```
+
+Open `http://127.0.0.1:8000/bench/three_viewer.html`. The page loads `bench/ktx2web.wasm` and calls `ktx2web_composite` for the albedo, normal, and metallic/roughness map pairs. It applies those WASM-produced textures to a PBR cube with `KTX2Loader`; it does not load precomposited output files. The page also measures WASM merge latency for the three maps and for 5, 10, 15, and 20-overlay combinations. The Three.js modules are loaded from jsDelivr, so the first view needs internet access.
+
 ## Repository contents
 
 - `src/` contains the KTX2 parser and writer, block compositor, transcoder interface, PNG codec, fixture generator, and benchmarks.
 - `csrc/` contains the C ABI used by Blood.
 - `build/` contains the WebAssembly linker wrapper.
-- `bench/` contains the browser harness and native diagnostic programs.
-- `testdata/` contains the small test fixtures; large generated benchmark fixtures are ignored.
+- `bench/` contains the browser harness, visual regression runner, and native diagnostic programs.
+- `testdata/` contains the small test fixtures and known-good visual references; large generated benchmark fixtures are ignored.
 
 Keep local names, email addresses, credentials, and private file metadata out of committed files. Use a repository-local, non-personal Git identity for local commits and review the staged diff before committing.

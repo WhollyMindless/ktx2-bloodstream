@@ -1,0 +1,273 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Blood Infusion WASM PBR viewer</title>
+<link rel="icon" href="data:,">
+<style>
+body { margin: 0; background: #181818; color: white; font: 16px sans-serif; }
+#status { padding: 12px; white-space: pre-wrap; }
+canvas { display: block; width: min(90vmin, 768px); height: min(90vmin, 768px); margin: auto; }
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.182.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<pre id="status">Loading WASM…</pre>
+<script type="module">
+import * as THREE from 'three';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const COUNT = 20;
+const COMBOS = [5, 10, 15, 20];
+const state = { exports: null, mem: null };
+let modulePromise = null;
+const status = document.getElementById('status');
+
+function heap8() { return new Uint8Array(state.mem.buffer); }
+
+async function initModule() {
+  const imports = {
+    env: {
+      __assert_fail: () => { throw new Error('wasm assert failed'); },
+      _ZSt15get_new_handlerv: () => 0,
+      __cxa_guard_acquire: (g) => {
+        const u8 = new Uint8Array(state.mem.buffer, g, 1);
+        if (u8[0] !== 0) return 0;
+        u8[0] = 1;
+        return 1;
+      },
+      __cxa_guard_release: () => {},
+      _abort_js: () => { throw new Error('wasm abort'); },
+      emscripten_resize_heap: (requested) => {
+        const cur = state.mem.buffer.byteLength;
+        if (requested <= cur) return 1;
+        const pages = Math.ceil((requested - cur) / 65536);
+        return state.mem.grow(pages) >= 0 ? 1 : 0;
+      },
+    },
+    wasi_snapshot_preview1: {
+      fd_close: () => 0,
+      fd_write: (fd, iovs, iovsLen, nwritten) => {
+        new DataView(state.mem.buffer).setUint32(nwritten, 0, true);
+        return 0;
+      },
+      fd_seek: () => 0,
+    },
+  };
+  const response = await fetch('./ktx2web.wasm');
+  if (!response.ok) throw new Error(`WASM fetch failed: HTTP ${response.status}`);
+  const bytes = await response.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, imports);
+  state.exports = instance.exports;
+  state.mem = state.exports.memory;
+  state.exports.__wasm_call_ctors();
+}
+
+function ensureModule() {
+  if (!modulePromise) modulePromise = initModule();
+  return modulePromise;
+}
+
+function alloc(n, align = 16) {
+  const p = state.exports.blood_alloc(n, align) >>> 0;
+  if (p === 0) throw new Error(`blood_alloc failed for ${n} bytes`);
+  return p;
+}
+
+async function fetchBytes(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+function outputCapacity(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(20, true);
+  const height = view.getUint32(24, true);
+  return Math.max(8192, Math.ceil(width / 4) * Math.ceil(height / 4) * 16 + 8192);
+}
+
+async function merge(baseBytes, overlayBytes, keepBytes = true) {
+  await ensureModule();
+  const targetMB = 256;
+  const curMB = state.mem.buffer.byteLength / 1048576;
+  if (curMB < targetMB) {
+    state.mem.grow(Math.ceil((targetMB - curMB) * 1048576 / 65536));
+  }
+
+  const count = overlayBytes.length;
+  if (count === 0) throw new Error('merge requires at least one overlay');
+  const total = overlayBytes.reduce((sum, bytes) => sum + bytes.length, 0);
+  const allocations = [];
+  const trackedAlloc = (n, align = 16) => {
+    const p = alloc(n, align);
+    allocations.push([p, n]);
+    return p;
+  };
+
+  try {
+    const basePtr = trackedAlloc(baseBytes.length);
+    const ovPtr = trackedAlloc(total);
+    const tablePtr = trackedAlloc(count * 16);
+    const outCap = outputCapacity(baseBytes);
+    const outPtr = trackedAlloc(outCap);
+
+    heap8().set(baseBytes, basePtr);
+    let off = 0;
+    const table = new BigUint64Array(state.mem.buffer, tablePtr, count * 2);
+    for (let i = 0; i < count; i++) {
+      heap8().set(overlayBytes[i], ovPtr + off);
+      table[i * 2] = BigInt(off);
+      table[i * 2 + 1] = BigInt(overlayBytes[i].length);
+      off += overlayBytes[i].length;
+    }
+
+    const start = performance.now();
+    const written = state.exports.ktx2web_composite(
+      basePtr, baseBytes.length, ovPtr, total, count,
+      tablePtr, count * 2, outPtr, outCap) >>> 0;
+    const latencyMs = performance.now() - start;
+    if (written === 0) throw new Error('WASM composite returned 0');
+    let bytes = null;
+    if (keepBytes) {
+      bytes = new Uint8Array(written);
+      bytes.set(heap8().subarray(outPtr, outPtr + written));
+    }
+    return { bytes, written, latencyMs };
+  } finally {
+    for (let i = allocations.length - 1; i >= 0; i--) {
+      state.exports.blood_free(allocations[i][0], allocations[i][1]);
+    }
+  }
+}
+
+async function mergeMap(name) {
+  const base = await fetchBytes(`../testdata/visual/${name}_base.ktx2`);
+  const overlay = await fetchBytes(`../testdata/visual/${name}_overlay.ktx2`);
+  return merge(base, [overlay]);
+}
+
+async function loadBenchmarkInputs() {
+  const base = await fetchBytes('../testdata/bench_base.ktx2');
+  const overlays = await Promise.all(Array.from({ length: COUNT }, (_, i) =>
+    fetchBytes(`../testdata/color_overlay_${String(i).padStart(2, '0')}.ktx2`)));
+  return { base, overlays };
+}
+
+async function makeTexture(loader, bytes, colorSpace) {
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+  try {
+    const texture = await loader.loadAsync(url);
+    texture.colorSpace = colorSpace;
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    return texture;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function main() {
+  status.textContent = 'Loading WASM…';
+  await ensureModule();
+
+  status.textContent = 'Merging albedo, normal, and metallic/roughness with WASM…';
+  const albedoResult = await mergeMap('albedo');
+  const normalResult = await mergeMap('normal');
+  const metallicResult = await mergeMap('metallic_roughness');
+
+  status.textContent = 'Loading 20-overlay benchmark fixtures…';
+  const { base, overlays } = await loadBenchmarkInputs();
+  const combos = [];
+  for (const count of COMBOS) {
+    status.textContent = `Merging combo: base + ${count} overlays…`;
+    const result = await merge(base, overlays.slice(0, count), false);
+    combos.push({ count, written: result.written, latencyMs: result.latencyMs });
+  }
+
+  status.textContent = 'Loading WASM textures into Three.js…';
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(768, 768);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x181818);
+  const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+  camera.position.set(3, 2, 4);
+  camera.lookAt(0, 0, 0);
+
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x404040, 2));
+  const key = new THREE.DirectionalLight(0xffffff, 3);
+  key.position.set(4, 5, 3);
+  scene.add(key);
+
+  const loader = new KTX2Loader();
+  loader.detectSupport(renderer);
+  const albedo = await makeTexture(loader, albedoResult.bytes, THREE.SRGBColorSpace);
+  const normal = await makeTexture(loader, normalResult.bytes, THREE.NoColorSpace);
+  const metallicRoughness = await makeTexture(loader, metallicResult.bytes, THREE.NoColorSpace);
+  const material = new THREE.MeshStandardMaterial({
+    map: albedo,
+    normalMap: normal,
+    metalnessMap: metallicRoughness,
+    roughnessMap: metallicRoughness,
+    metalness: 1,
+    roughness: 1,
+  });
+  const cube = new THREE.Mesh(new THREE.BoxGeometry(1.6, 1.6, 1.6), material);
+  cube.rotation.set(0.2, 0.5, 0);
+  const edges = new THREE.LineSegments(
+    new THREE.EdgesGeometry(cube.geometry),
+    new THREE.LineBasicMaterial({ color: 0xffffff }));
+  cube.add(edges);
+  scene.add(cube);
+
+  const formatMs = (value) => value < 0.01 ? '<0.01 ms' : `${value.toFixed(2)} ms`;
+  const mapLines = [
+    `albedo (1 overlay): ${formatMs(albedoResult.latencyMs)}`,
+    `normal (1 overlay): ${formatMs(normalResult.latencyMs)}`,
+    `metallic/roughness (1 overlay): ${formatMs(metallicResult.latencyMs)}`,
+  ];
+  const comboLines = combos.map(combo =>
+    `${combo.count} overlays: ${formatMs(combo.latencyMs)} (${combo.written} bytes)`);
+  status.textContent = [
+    'PBR cube — all maps produced by WASM',
+    ...mapLines,
+    'Combo WASM merge latency:',
+    ...comboLines,
+  ].join('\n');
+
+  window.wasmViewerInfo = {
+    maps: {
+      albedo: albedoResult.latencyMs,
+      normal: normalResult.latencyMs,
+      metallicRoughness: metallicResult.latencyMs,
+    },
+    combos,
+    format: albedo.format,
+  };
+  window.wasmViewerReady = true;
+
+  function animate() {
+    requestAnimationFrame(animate);
+    cube.rotation.y += 0.005;
+    renderer.render(scene, camera);
+  }
+  animate();
+}
+
+window.wasmViewer = { initModule, merge };
+main().catch((error) => {
+  console.error(error);
+  window.wasmViewerError = error.message;
+  status.textContent = `Error: ${error.message}`;
+});
+</script>
+</body>
+</html>
