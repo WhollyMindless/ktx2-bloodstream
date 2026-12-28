@@ -43,6 +43,31 @@ pub fn block_copy_bc3_in_place(mut base: Vec<u8>, overlay: [u8]) fails { std.Mal
     }
 }
 
+pub fn block_copy_bc3_resolved_in_place(
+        mut base: Vec<u8>, overlay: [u8], mut resolved: Vec<u8>, remaining: u64) -> u64
+        fails { std.Malformed } {
+    let n = base.len()
+    if n % 16 != 0 || overlay.len() != n || resolved.len() != n / 16 || remaining > resolved.len() {
+        fail std.Malformed { at: 0 }
+    }
+    loop (off: u64 = 0, left: u64 = remaining) {
+        if off >= n || left == 0 {
+            break left
+        } else {
+            let block = off / 16
+            if resolved[block] == 0 && bc3_block_opaque(overlay[off..off + 16]) {
+                for k in 0..16 {
+                    base[off + k] = overlay[off + k]
+                }
+                resolved[block] = 1
+                continue(off + 16, left - 1)
+            } else {
+                continue(off + 16, left)
+            }
+        }
+    }
+}
+
 priv fn channel_matches(a: u8, b: u64, tolerance: u64) -> bool {
     let av = a.to_u64()
     if av > b { av - b <= tolerance } else { b - av <= tolerance }
@@ -84,13 +109,12 @@ priv fn bc3_key_block(key: u64) -> Vec<u8> {
 pub fn block_copy_bc3_in_place_keyed(
         mut base: Vec<u8>, overlay: [u8], rgba: [u8],
         width: u64, height: u64, key: u64, tolerance: u64) fails { std.Malformed } {
-    if base.len() != overlay.len() || base.len() % 16 != 0
-       || width == 0 || height == 0 || width % 4 != 0 || height % 4 != 0
-       || rgba.len() != width * height * 4 {
+    let bx = (width + 3) / 4
+    let by = (height + 3) / 4
+    if base.len() != overlay.len() || width == 0 || height == 0
+       || base.len() != bx * by * 16 || rgba.len() != width * height * 4 {
         fail std.Malformed { at: 0 }
     }
-    let bx = width / 4
-    let by = height / 4
     let kr = (key >> 16) & 0xFF
     let kg = (key >> 8) & 0xFF
     let kb = key & 0xFF
@@ -105,11 +129,15 @@ pub fn block_copy_bc3_in_place_keyed(
                 } else {
                     let x = (block % bx) * 4 + p % 4
                     let y = (block / bx) * 4 + p / 4
-                    let at = (y * width + x) * 4
-                    let matches = channel_matches(rgba[at], kr, tolerance)
-                               && channel_matches(rgba[at + 1], kg, tolerance)
-                               && channel_matches(rgba[at + 2], kb, tolerance)
-                    continue(p + 1, same && matches)
+                    if x >= width || y >= height {
+                        continue(p + 1, same)
+                    } else {
+                        let at = (y * width + x) * 4
+                        let matches = channel_matches(rgba[at], kr, tolerance)
+                                   && channel_matches(rgba[at + 1], kg, tolerance)
+                                   && channel_matches(rgba[at + 2], kb, tolerance)
+                        continue(p + 1, same && matches)
+                    }
                 }
             }
             let off = block * 16
@@ -168,6 +196,26 @@ test "block_copy_bc3_in_place replaces only opaque blocks" {
     block_copy_bc3_in_place(mut base, over.view_of())?
     assert base[0] == 255 && base[1] == 255 && base[2] == 0xBB
     assert base[16] == 0xAA && base[31] == 0xAA
+}
+
+test "resolved copy preserves higher-priority blocks" {
+    let base: Vec<u8> = Vec.filled(32, 0xAA)
+    let resolved: Vec<u8> = Vec.filled(2, 0)
+    let top: Vec<u8> = Vec.filled(32, 0xBB)
+    top[0] = 255
+    top[1] = 255
+    let bottom: Vec<u8> = Vec.filled(32, 0xCC)
+    bottom[0] = 255
+    bottom[1] = 255
+    bottom[16] = 255
+    bottom[17] = 255
+
+    let left = block_copy_bc3_resolved_in_place(mut base, top.view_of(), mut resolved, 2)?
+    assert left == 1
+    let left = block_copy_bc3_resolved_in_place(mut base, bottom.view_of(), mut resolved, left)?
+    assert left == 0
+    assert base[0] == 255 && base[1] == 255 && base[15] == 0xBB
+    assert base[16] == 255 && base[17] == 255 && base[31] == 0xCC
 }
 
 test "block_copy_bc3 rejects mismatched or non-block lengths" {
@@ -245,18 +293,63 @@ pub fn compose_bc3_keyed(base_ktx: [u8], overlay_ktx: [u8], level: u32,
     base_blocks
 }
 
+pub fn compose_bc3_levels(base_ktx: [u8], overlay_ktx: [u8]) -> Vec<Vec<u8>>
+        needs { ktx2tc.Transcoder } fails { std.Malformed } {
+    let bh = ktx2info.parse_header(base_ktx)?
+    let oh = ktx2info.parse_header(overlay_ktx)?
+    if bh.pixel_width != oh.pixel_width || bh.pixel_height != oh.pixel_height
+       || bh.level_count == 0 || bh.level_count != oh.level_count {
+        fail std.Malformed { at: 0 }
+    }
+    let levels: Vec<Vec<u8>> = Vec.with_capacity(bh.level_count)
+    for level in 0..bh.level_count {
+        let base_blocks = ktx2tc.transcode_level_fmt(base_ktx, level.to_u32(), ktx2tc.FMT_BC3)?
+        let over_blocks = ktx2tc.transcode_level_fmt(overlay_ktx, level.to_u32(), ktx2tc.FMT_BC3)?
+        block_copy_bc3_in_place(mut base_blocks, over_blocks.view_of())?
+        levels.push(base_blocks)
+    }
+    levels
+}
+
+pub fn compose_bc3_keyed_levels(base_ktx: [u8], overlay_ktx: [u8], key: u64, tolerance: u64) -> Vec<Vec<u8>>
+        needs { ktx2tc.Transcoder } fails { std.Malformed } {
+    let bh = ktx2info.parse_header(base_ktx)?
+    let oh = ktx2info.parse_header(overlay_ktx)?
+    if bh.pixel_width != oh.pixel_width || bh.pixel_height != oh.pixel_height
+       || bh.level_count == 0 || bh.level_count != oh.level_count {
+        fail std.Malformed { at: 0 }
+    }
+    let levels: Vec<Vec<u8>> = Vec.with_capacity(bh.level_count)
+    for level in 0..bh.level_count {
+        let base_blocks = ktx2tc.transcode_level_fmt(base_ktx, level.to_u32(), ktx2tc.FMT_BC3)?
+        let over_blocks = ktx2tc.transcode_level_fmt(overlay_ktx, level.to_u32(), ktx2tc.FMT_BC3)?
+        let over_rgba = ktx2tc.transcode_level_fmt(overlay_ktx, level.to_u32(), ktx2tc.FMT_RGBA32)?
+        let w0 = bh.pixel_width >> level
+        let h0 = bh.pixel_height >> level
+        let w = if w0 == 0 { 1 } else { w0 }
+        let h = if h0 == 0 { 1 } else { h0 }
+        block_copy_bc3_in_place_keyed(
+            mut base_blocks, over_blocks.view_of(), over_rgba.view_of(), w, h, key, tolerance)?
+        levels.push(base_blocks)
+    }
+    levels
+}
+
 priv fn ms(a: u64, b: u64) -> f64 { (b.wrapping_sub(a)).to_f64() / 1_000_000.0 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     provide { ktx2tc.Transcoder } {
         let args = std.os.args()
         if args.len() < 3 {
-            std.sys.Stdio.write_out("usage: ktx2copy <base.ktx2> <overlay.ktx2> <out.ktx2> [level] [keyOn] [tolerance]\n") ?? ()
+            std.sys.Stdio.write_out("usage: ktx2copy <base.ktx2> <overlay.ktx2> <out.ktx2> [level|all] [keyOn] [tolerance]\n") ?? ()
             1
         } else {
-            let level: u32 = if args.len() >= 4 { (std.num.parse_u64(args[3]) ?? 0).to_u32() } else { 0 }
+            let level_arg = if args.len() >= 4 { args[3] } else { "all" }
+            let full_chain = args.len() < 4 || level_arg == "all"
+            let level: u32 = if full_chain { 0 } else { (std.num.parse_u64(level_arg) ?? 0).to_u32() }
             let key = if args.len() >= 5 { parse_hex_color(args[4]) } else { 0 }
             let tolerance = if args.len() >= 6 { std.num.parse_u64(args[5]) ?? 0 } else { 0 }
+            let keyed = args.len() >= 5
             let t0 = std.sys.Clock.now()
             let base_ktx = std.sys.Fs.read(args[0])?
             let over_ktx = std.sys.Fs.read(args[1])?
@@ -266,19 +359,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             let tw0 = std.sys.Clock.now()
             let _ = ktx2tc.transcode_level_fmt(base_ktx, warm_level, ktx2tc.FMT_BC3)?
             let tw1 = std.sys.Clock.now()
-            let blocks = if args.len() >= 5 {
-                compose_bc3_keyed(base_ktx, over_ktx, level, key, tolerance)?
+            let out = if full_chain && keyed {
+                let levels = compose_bc3_keyed_levels(base_ktx, over_ktx, key, tolerance)?
+                ktx2info.write_ktx2_levels(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels)?
+            } else if full_chain {
+                let levels = compose_bc3_levels(base_ktx, over_ktx)?
+                ktx2info.write_ktx2_levels(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels)?
+            } else if keyed {
+                let blocks = compose_bc3_keyed(base_ktx, over_ktx, level, key, tolerance)?
+                ktx2info.write_ktx2(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, blocks.view_of())?
             } else {
-                compose_bc3(base_ktx, over_ktx, level)?
+                let blocks = compose_bc3(base_ktx, over_ktx, level)?
+                ktx2info.write_ktx2(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, blocks.view_of())?
             }
             let t2 = std.sys.Clock.now()
-            let out = ktx2info.write_ktx2(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, blocks.view_of())?
             std.sys.Fs.write(args[2], out)?
             let t3 = std.sys.Clock.now()
-            let report = "composed level=${level} -> ${out.len()} bytes (BC3 KTX2)\n"
+            let scope = if full_chain { "all levels" } else { "level ${level}" }
+            let report = "composed ${scope} -> ${out.len()} bytes (BC3 KTX2)\n"
             let report = "${report}warmup (one-time init): ${ms(tw0, tw1)} ms\n"
             let report = "${report}read: ${ms(t0, t1)} ms\n"
-            let report = "${report}compose (transcode x2 + block copy): ${ms(tw1, t2)} ms\n"
+            let report = "${report}compose (transcode + block copy): ${ms(tw1, t2)} ms\n"
             let report = "${report}write: ${ms(t2, t3)} ms\n"
             std.sys.Stdio.write_out(report)?
             0
@@ -335,6 +436,29 @@ test "keyed copy fills all-purple blocks and copies mixed blocks" {
     assert base[32] == 255 && base[33] == 255 && base[41] == 0xF8
 }
 
+test "keyed copy handles partial BC3 blocks at small mip sizes" {
+    let base: Vec<u8> = Vec.filled(16, 0xAA)
+    let overlay: Vec<u8> = Vec.filled(16, 0xBB)
+    overlay[0] = 255
+    overlay[1] = 255
+    let rgba: Vec<u8> = Vec.filled(16, 0)
+    block_copy_bc3_in_place_keyed(mut base, overlay.view_of(), rgba.view_of(), 2, 2, 0, 0)?
+    let expected = bc3_key_block(0)
+    for k in 0..16 {
+        assert base[k] == expected[k]
+    }
+
+    let mixed_base: Vec<u8> = Vec.filled(16, 0xAA)
+    let mixed_overlay: Vec<u8> = Vec.filled(16, 0xCC)
+    mixed_overlay[0] = 255
+    mixed_overlay[1] = 255
+    let mixed_rgba: Vec<u8> = Vec.filled(16, 0)
+    mixed_rgba[0] = 255
+    block_copy_bc3_in_place_keyed(
+        mut mixed_base, mixed_overlay.view_of(), mixed_rgba.view_of(), 2, 2, 0, 0)?
+    assert mixed_base[0] == 255 && mixed_base[2] == 0xCC
+}
+
 test "hex color parser accepts a 0x prefix" {
     assert parse_hex_color("0x8080FF") == 0x8080FF
     assert parse_hex_color("8080ff") == 0x8080FF
@@ -379,4 +503,91 @@ test "checkerboard composite yields pure red and blue blocks" {
         }
     }
     assert bad == 0
+}
+
+test "compose_bc3_levels matches single-level composition for every mip" {
+    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let overlay = std.sys.Fs.read("testdata/mip_overlay.ktx2")?
+        let levels = compose_bc3_levels(data, overlay)?
+        let h = ktx2info.parse_header(data)?
+        assert levels.len() == h.level_count
+        for level in 0..levels.len() {
+            let expected = compose_bc3(data, overlay, level.to_u32())?
+            assert levels[level].len() == expected.len()
+            let same = loop (i: u64 = 0, same: bool = true) {
+                if i >= expected.len() || !same {
+                    break same
+                } else {
+                    continue(i + 1, same && levels[level][i] == expected[i])
+                }
+            }
+            assert same
+        }
+        let encoded = ktx2info.write_ktx2_levels(
+            ktx2info.VK_BC3_UNORM_BLOCK, h.pixel_width, h.pixel_height, levels)?
+        let out_h = ktx2info.parse_header(encoded)?
+        assert out_h.level_count == h.level_count
+        let out_levels = ktx2info.parse_levels(encoded, out_h)?
+        assert out_levels.len() == levels.len()
+        for level in 0..out_levels.len() {
+            assert out_levels[level].byte_length == levels[level].len()
+            assert out_levels[level].uncompressed_byte_length == levels[level].len()
+        }
+    }
+}
+
+test "resolved multi-overlay merge matches sequential merge at every mip" {
+    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+        let base = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let lower = std.sys.Fs.read("testdata/mip_overlay.ktx2")?
+        let upper = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let bh = ktx2info.parse_header(base)?
+        for level in 0..bh.level_count {
+            let expected = ktx2tc.transcode_level_fmt(base, level.to_u32(), ktx2tc.FMT_BC3)?
+            let lower_blocks = ktx2tc.transcode_level_fmt(lower, level.to_u32(), ktx2tc.FMT_BC3)?
+            let upper_blocks = ktx2tc.transcode_level_fmt(upper, level.to_u32(), ktx2tc.FMT_BC3)?
+            ktx2copy.block_copy_bc3_in_place(mut expected, lower_blocks.view_of())?
+            ktx2copy.block_copy_bc3_in_place(mut expected, upper_blocks.view_of())?
+
+            let actual = ktx2tc.transcode_level_fmt(base, level.to_u32(), ktx2tc.FMT_BC3)?
+            let actual_lower = ktx2tc.transcode_level_fmt(lower, level.to_u32(), ktx2tc.FMT_BC3)?
+            let actual_upper = ktx2tc.transcode_level_fmt(upper, level.to_u32(), ktx2tc.FMT_BC3)?
+            let resolved: Vec<u8> = Vec.filled(actual.len() / 16, 0)
+            let left = ktx2copy.block_copy_bc3_resolved_in_place(
+                mut actual, actual_upper.view_of(), mut resolved, actual.len() / 16)?
+            let _ = ktx2copy.block_copy_bc3_resolved_in_place(
+                mut actual, actual_lower.view_of(), mut resolved, left)?
+            assert actual.len() == expected.len()
+            let same = loop (i: u64 = 0, same: bool = true) {
+                if i >= expected.len() || !same {
+                    break same
+                } else {
+                    continue(i + 1, same && actual[i] == expected[i])
+                }
+            }
+            assert same
+        }
+    }
+}
+
+test "compose_bc3_keyed_levels matches single-level composition for every mip" {
+    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let overlay = std.sys.Fs.read("testdata/mip_overlay.ktx2")?
+        let levels = compose_bc3_keyed_levels(data, overlay, 0x8080FF, 8)?
+        assert levels.len() == 9
+        for level in 0..levels.len() {
+            let expected = compose_bc3_keyed(data, overlay, level.to_u32(), 0x8080FF, 8)?
+            assert levels[level].len() == expected.len()
+            let same = loop (i: u64 = 0, same: bool = true) {
+                if i >= expected.len() || !same {
+                    break same
+                } else {
+                    continue(i + 1, same && levels[level][i] == expected[i])
+                }
+            }
+            assert same
+        }
+    }
 }

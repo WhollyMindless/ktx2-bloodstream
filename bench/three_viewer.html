@@ -172,7 +172,14 @@ function outputCapacity(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const width = view.getUint32(20, true);
   const height = view.getUint32(24, true);
-  return Math.max(8192, Math.ceil(width / 4) * Math.ceil(height / 4) * 16 + 8192);
+  const levelCount = Math.max(1, view.getUint32(40, true));
+  let blocks = 0;
+  for (let level = 0; level < levelCount; level++) {
+    const w = Math.max(1, Math.floor(width / (2 ** level)));
+    const h = Math.max(1, Math.floor(height / (2 ** level)));
+    blocks += Math.ceil(w / 4) * Math.ceil(h / 4);
+  }
+  return blocks * 16 + levelCount * 24 + 8192;
 }
 
 async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS, keyOn = null) {

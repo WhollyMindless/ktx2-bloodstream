@@ -36,10 +36,9 @@ priv fn composite_inner(base: [u8], overlays: [u8], n: u32, table: [u64], mut ou
         needs { ktx2tc.Transcoder } fails { std.Malformed } {
     let bh = ktx2info.parse_header(base)?
     let n_u64 = n.to_u64()
-    if table.len() < n_u64 * 2 {
+    if table.len() < n_u64 * 2 || bh.level_count == 0 {
         fail std.Malformed { at: 0 }
     }
-    let cur = ktx2tc.transcode_level_fmt(base, 0, ktx2tc.FMT_BC3)?
     loop (i: u64 = 0) {
         if i >= n_u64 {
             break
@@ -51,15 +50,42 @@ priv fn composite_inner(base: [u8], overlays: [u8], n: u32, table: [u64], mut ou
             }
             let ov = overlays[off..off + len]
             let oh = ktx2info.parse_header(ov)?
-            if oh.pixel_width != bh.pixel_width || oh.pixel_height != bh.pixel_height {
+            if oh.pixel_width != bh.pixel_width || oh.pixel_height != bh.pixel_height
+               || oh.level_count != bh.level_count {
                 fail std.Malformed { at: 0 }
             }
-            let ob = ktx2tc.transcode_level_fmt(ov, 0, ktx2tc.FMT_BC3)?
-            ktx2copy.block_copy_bc3_in_place(mut cur, ob.view_of())?
             continue(i + 1)
         }
     }
-    let ktx = ktx2info.write_ktx2(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, cur.view_of())?
+    let levels: Vec<Vec<u8>> = Vec.with_capacity(bh.level_count)
+    for level in 0..bh.level_count {
+        let cur = ktx2tc.transcode_level_fmt(base, level.to_u32(), ktx2tc.FMT_BC3)?
+        if cur.len() % 16 != 0 {
+            fail std.Malformed { at: 0 }
+        }
+        let blocks = cur.len() / 16
+        let resolved: Vec<u8> = Vec.filled(blocks, 0)
+        let _ = loop (i: u64 = n_u64, left: u64 = blocks) {
+            if i == 0 || left == 0 {
+                break left
+            } else {
+                let index = i - 1
+                let off = table[index * 2]
+                let len = table[index * 2 + 1]
+                let ov = overlays[off..off + len]
+                let ob = ktx2tc.transcode_level_fmt(ov, level.to_u32(), ktx2tc.FMT_BC3)?
+                if ob.len() != cur.len() {
+                    fail std.Malformed { at: 0 }
+                }
+                let next = ktx2copy.block_copy_bc3_resolved_in_place(
+                    mut cur, ob.view_of(), mut resolved, left)?
+                continue(i - 1, next)
+            }
+        }
+        levels.push(cur)
+    }
+    let ktx = ktx2info.write_ktx2_levels(
+        ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels)?
     if ktx.len() > out.len() {
         fail std.Malformed { at: 0 }
     }
@@ -75,10 +101,9 @@ priv fn composite_keyed_inner(base: [u8], overlays: [u8], n: u32, table: [u64], 
         needs { ktx2tc.Transcoder } fails { std.Malformed } {
     let bh = ktx2info.parse_header(base)?
     let n_u64 = n.to_u64()
-    if table.len() < n_u64 * 2 {
+    if table.len() < n_u64 * 2 || bh.level_count == 0 {
         fail std.Malformed { at: 0 }
     }
-    let cur = ktx2tc.transcode_level_fmt(base, 0, ktx2tc.FMT_BC3)?
     loop (i: u64 = 0) {
         if i >= n_u64 {
             break
@@ -90,18 +115,38 @@ priv fn composite_keyed_inner(base: [u8], overlays: [u8], n: u32, table: [u64], 
             }
             let ov = overlays[off..off + len]
             let oh = ktx2info.parse_header(ov)?
-            if oh.pixel_width != bh.pixel_width || oh.pixel_height != bh.pixel_height {
+            if oh.pixel_width != bh.pixel_width || oh.pixel_height != bh.pixel_height
+               || oh.level_count != bh.level_count {
                 fail std.Malformed { at: 0 }
             }
-            let ob = ktx2tc.transcode_level_fmt(ov, 0, ktx2tc.FMT_BC3)?
-            let rgba = ktx2tc.transcode_level_fmt(ov, 0, ktx2tc.FMT_RGBA32)?
-            ktx2copy.block_copy_bc3_in_place_keyed(
-                mut cur, ob.view_of(), rgba.view_of(),
-                oh.pixel_width, oh.pixel_height, key, tolerance)?
             continue(i + 1)
         }
     }
-    let ktx = ktx2info.write_ktx2(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, cur.view_of())?
+    let levels: Vec<Vec<u8>> = Vec.with_capacity(bh.level_count)
+    for level in 0..bh.level_count {
+        let cur = ktx2tc.transcode_level_fmt(base, level.to_u32(), ktx2tc.FMT_BC3)?
+        let w0 = bh.pixel_width >> level
+        let h0 = bh.pixel_height >> level
+        let w = if w0 == 0 { 1 } else { w0 }
+        let h = if h0 == 0 { 1 } else { h0 }
+        loop (i: u64 = 0) {
+            if i >= n_u64 {
+                break
+            } else {
+                let off = table[i * 2]
+                let len = table[i * 2 + 1]
+                let ov = overlays[off..off + len]
+                let ob = ktx2tc.transcode_level_fmt(ov, level.to_u32(), ktx2tc.FMT_BC3)?
+                let rgba = ktx2tc.transcode_level_fmt(ov, level.to_u32(), ktx2tc.FMT_RGBA32)?
+                ktx2copy.block_copy_bc3_in_place_keyed(
+                    mut cur, ob.view_of(), rgba.view_of(), w, h, key, tolerance)?
+                continue(i + 1)
+            }
+        }
+        levels.push(cur)
+    }
+    let ktx = ktx2info.write_ktx2_levels(
+        ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels)?
     if ktx.len() > out.len() {
         fail std.Malformed { at: 0 }
     }

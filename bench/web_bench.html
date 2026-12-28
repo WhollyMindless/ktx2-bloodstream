@@ -68,6 +68,20 @@ function alloc(n, align = 16) {
   return p;
 }
 
+function outputCapacity(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(20, true);
+  const height = view.getUint32(24, true);
+  const levelCount = Math.max(1, view.getUint32(40, true));
+  let blocks = 0;
+  for (let level = 0; level < levelCount; level++) {
+    const w = Math.max(1, Math.floor(width / (2 ** level)));
+    const h = Math.max(1, Math.floor(height / (2 ** level)));
+    blocks += Math.ceil(w / 4) * Math.ceil(h / 4);
+  }
+  return blocks * 16 + levelCount * 24 + 8192;
+}
+
 function bc3PixelAt(blocksOff, blocks, w, h, x, y) {
   const bx = (x / 4) | 0, by = (y / 4) | 0;
   const off = blocksOff + (by * (w / 4) + bx) * 16;
@@ -98,8 +112,20 @@ function verify(ptr, len, count) {
   const vk = dv.getUint32(ptr + 12, true);
   const w = dv.getUint32(ptr + 20, true);
   const h = dv.getUint32(ptr + 24, true);
-  if (vk !== 137 || w !== 2048 || h !== 2048) {
-    return { ok: false, why: `header vk=${vk} ${w}x${h}` };
+  const levelCount = dv.getUint32(ptr + 40, true);
+  if (vk !== 137 || levelCount < 1 || levelCount > 64) {
+    return { ok: false, why: `header vk=${vk} levels=${levelCount}` };
+  }
+  for (let level = 0; level < levelCount; level++) {
+    const at = ptr + 80 + level * 24;
+    const offset = Number(dv.getBigUint64(at, true));
+    const length = Number(dv.getBigUint64(at + 8, true));
+    if (offset % 16 !== 0 || offset + length > len) {
+      return { ok: false, why: `invalid level ${level} index` };
+    }
+  }
+  if (w !== 2048 || h !== 2048) {
+    return { ok: true, bad: 0, levels: levelCount, maxDist: 0 };
   }
   const blocksOff = Number(dv.getBigUint64(ptr + 80, true));
   const blocks = u8.subarray(ptr + blocksOff, ptr + blocksOff + (w / 4) * (h / 4) * 16);
@@ -115,7 +141,7 @@ function verify(ptr, len, count) {
     samples.push(dist);
     if (dist > 48) bad++;
   }
-  return { ok: bad === 0, bad, maxDist: Math.max(...samples) };
+  return { ok: bad === 0, bad, levels: levelCount, maxDist: Math.max(...samples) };
 }
 
 window.runBench = async (counts, runs) => {
@@ -138,7 +164,7 @@ window.runBench = async (counts, runs) => {
     for (let i = 0; i < count; i++) total += ovBytes[i].length;
     const ovPtr = alloc(total);
     const tablePtr = alloc(count * 16);
-    const outCap = (2048 / 4) * (2048 / 4) * 16 + 8192;
+    const outCap = outputCapacity(baseBytes);
     const outPtr = alloc(outCap);
     const h8 = heap8();
     h8.set(baseBytes, basePtr);

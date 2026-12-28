@@ -235,13 +235,33 @@ pub fn dfd_for(vk_format: u64) -> Vec<u8> fails { std.Malformed } {
     }
 }
 
-pub fn write_ktx2(vk_format: u64, pixel_width: u64, pixel_height: u64, level: [u8]) -> Vec<u8>
+pub fn write_ktx2_levels(
+        vk_format: u64, pixel_width: u64, pixel_height: u64, levels: Vec<Vec<u8>>) -> Vec<u8>
         fails { std.Malformed } {
+    if levels.len() == 0 {
+        fail std.Malformed { at: 0 }
+    }
     let dfd = dfd_for(vk_format)?
-    let dfd_offset: u64 = HEADER_SIZE + LEVEL_SIZE
+    let level_count = levels.len()
+    let dfd_offset: u64 = HEADER_SIZE + level_count * LEVEL_SIZE
     let after_dfd = dfd_offset + dfd.len()
     let data_offset = after_dfd + (LEVEL_ALIGN - (after_dfd % LEVEL_ALIGN)) % LEVEL_ALIGN
-    let b: Vec<u8> = Vec.with_capacity(data_offset + level.len())
+    let offsets: Vec<u64> = Vec.with_capacity(level_count)
+    let cursor = loop (i: u64 = 0, at: u64 = data_offset) {
+        if i >= level_count {
+            break at
+        } else {
+            let len = levels[i].len()
+            offsets.push(at)
+            let next = at + len
+            if i + 1 < level_count {
+                continue(i + 1, next + (LEVEL_ALIGN - (next % LEVEL_ALIGN)) % LEVEL_ALIGN)
+            } else {
+                continue(i + 1, next)
+            }
+        }
+    }
+    let b: Vec<u8> = Vec.with_capacity(cursor)
     for i in 0..12 {
         b.push(id_byte(i))
     }
@@ -252,7 +272,7 @@ pub fn write_ktx2(vk_format: u64, pixel_width: u64, pixel_height: u64, level: [u
     put_u32(mut b, 0)
     put_u32(mut b, 0)
     put_u32(mut b, 1)
-    put_u32(mut b, 1)
+    put_u32(mut b, level_count)
     put_u32(mut b, 0)
     put_u32(mut b, dfd_offset)
     put_u32(mut b, dfd.len())
@@ -260,9 +280,12 @@ pub fn write_ktx2(vk_format: u64, pixel_width: u64, pixel_height: u64, level: [u
     put_u32(mut b, 0)
     put_u64(mut b, 0)
     put_u64(mut b, 0)
-    put_u64(mut b, data_offset)
-    put_u64(mut b, level.len())
-    put_u64(mut b, level.len())
+    for i in 0..level_count {
+        let len = levels[i].len()
+        put_u64(mut b, offsets[i])
+        put_u64(mut b, len)
+        put_u64(mut b, len)
+    }
     for i in 0..dfd.len() {
         b.push(dfd[i])
     }
@@ -274,10 +297,29 @@ pub fn write_ktx2(vk_format: u64, pixel_width: u64, pixel_height: u64, level: [u
             continue(i + 1)
         }
     }
-    for i in 0..level.len() {
-        b.push(level[i])
+    for i in 0..level_count {
+        let level = levels[i]
+        for k in 0..level.len() {
+            b.push(level[k])
+        }
+        let next = if i + 1 < level_count { offsets[i + 1] } else { cursor }
+        loop (p: u64 = b.len()) {
+            if p >= next {
+                break
+            } else {
+                b.push(0)
+                continue(p + 1)
+            }
+        }
     }
     b
+}
+
+pub fn write_ktx2(vk_format: u64, pixel_width: u64, pixel_height: u64, level: [u8]) -> Vec<u8>
+        fails { std.Malformed } {
+    let levels: Vec<Vec<u8>> = Vec.new()
+    levels.push(level.to_vec())
+    write_ktx2_levels(vk_format, pixel_width, pixel_height, levels)?
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
@@ -385,4 +427,25 @@ test "write_ktx2 pads BC7 level data to 16-byte alignment" {
     assert h.dfd_byte_length == 44
     assert levels[0].byte_offset == 160
     assert levels[0].byte_offset % 16 == 0
+}
+
+test "write_ktx2_levels round-trips every mip level" {
+    let input: Vec<Vec<u8>> = Vec.new()
+    input.push(Vec.filled(16, 0x11))
+    input.push(Vec.filled(32, 0x22))
+    input.push(Vec.filled(16, 0x33))
+    let f = write_ktx2_levels(VK_BC3_UNORM_BLOCK, 256, 256, input)?
+    let h = parse_header(f)?
+    assert h.level_count == 3
+    assert h.dfd_byte_offset == HEADER_SIZE + 3 * LEVEL_SIZE
+    let levels = parse_levels(f, h)?
+    assert levels.len() == 3
+    assert levels[0].byte_offset % 16 == 0
+    assert levels[1].byte_offset == levels[0].byte_offset + 16
+    assert levels[2].byte_offset == levels[1].byte_offset + 32
+    assert levels[0].byte_length == 16 && levels[1].byte_length == 32 && levels[2].byte_length == 16
+    assert f[levels[0].byte_offset] == 0x11
+    assert f[levels[1].byte_offset] == 0x22
+    assert f[levels[2].byte_offset] == 0x33
+    assert f.len() == levels[2].byte_offset + 16
 }

@@ -39,7 +39,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             counts.push(20)
 
             let report = ""
-            report.push("ktx2bench — block-copy composite latency (BC3, ${mkcolors.SIZE}x${mkcolors.SIZE}, level 0)\n")
+            report.push("ktx2bench — block-copy composite latency (BC3, all mip levels)\n")
             report.push("base: ${base_path}\n")
             report.push("overlays: testdata/color_overlay_00..19.ktx2 (one spectrum color each; count N uses the first N)\n")
             report.push("runs per count: ${runs} (+1 warmup)\n\n")
@@ -74,41 +74,64 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
                             }
                             let read_ns = std.sys.Clock.now().wrapping_sub(t0)
 
-                            let t1 = std.sys.Clock.now()
                             let bh = ktx2info.parse_header(files[0])?
-                            let cur = ktx2tc.transcode_level_fmt(files[0], 0, ktx2tc.FMT_BC3)?
-                            let base_tr_ns = std.sys.Clock.now().wrapping_sub(t1)
-
-                            let overs: Vec<Vec<u8>> = Vec.new()
+                            if bh.level_count == 0 {
+                                fail std.Malformed { at: 0 }
+                            }
                             loop (i: u64 = 1) {
                                 if i >= files.len() {
                                     break
                                 } else {
                                     let oh = ktx2info.parse_header(files[i])?
-                                    if oh.pixel_width != bh.pixel_width || oh.pixel_height != bh.pixel_height {
+                                    if oh.pixel_width != bh.pixel_width || oh.pixel_height != bh.pixel_height
+                                       || oh.level_count != bh.level_count {
                                         fail std.Malformed { at: 0 }
                                     }
-                                    let ob = ktx2tc.transcode_level_fmt(files[i], 0, ktx2tc.FMT_BC3)?
-                                    overs.push(ob)
                                     continue(i + 1)
                                 }
                             }
-                            let over_tr_ns = std.sys.Clock.now().wrapping_sub(t1).wrapping_sub(base_tr_ns)
+                            let levels: Vec<Vec<u8>> = Vec.with_capacity(bh.level_count)
+                            let timings: Vec<u64> = Vec.filled(3, 0)
+                            for level in 0..bh.level_count {
+                                let base_start = std.sys.Clock.now()
+                                let cur = ktx2tc.transcode_level_fmt(files[0], level.to_u32(), ktx2tc.FMT_BC3)?
+                                timings[0] = timings[0] + std.sys.Clock.now().wrapping_sub(base_start)
 
-                            let t2 = std.sys.Clock.now()
-                            loop (i: u64 = 0) {
-                                if i >= overs.len() {
-                                    break
-                                } else {
-                                    let ob = overs[i]
-                                    ktx2copy.block_copy_bc3_in_place(mut cur, ob.view_of())?
-                                    continue(i + 1)
+                                let over_start = std.sys.Clock.now()
+                                let overs: Vec<Vec<u8>> = Vec.new()
+                                loop (i: u64 = 1) {
+                                    if i >= files.len() {
+                                        break
+                                    } else {
+                                        let ob = ktx2tc.transcode_level_fmt(files[i], level.to_u32(), ktx2tc.FMT_BC3)?
+                                        overs.push(ob)
+                                        continue(i + 1)
+                                    }
                                 }
+                                timings[1] = timings[1] + std.sys.Clock.now().wrapping_sub(over_start)
+
+                                let copy_start = std.sys.Clock.now()
+                                let resolved: Vec<u8> = Vec.filled(cur.len() / 16, 0)
+                                let _ = loop (i: u64 = overs.len(), left: u64 = cur.len() / 16) {
+                                    if i == 0 || left == 0 {
+                                        break left
+                                    } else {
+                                        let ob = overs[i - 1]
+                                        let next = ktx2copy.block_copy_bc3_resolved_in_place(
+                                            mut cur, ob.view_of(), mut resolved, left)?
+                                        continue(i - 1, next)
+                                    }
+                                }
+                                timings[2] = timings[2] + std.sys.Clock.now().wrapping_sub(copy_start)
+                                levels.push(cur)
                             }
-                            let copy_ns = std.sys.Clock.now().wrapping_sub(t2)
+                            let base_tr_ns = timings[0]
+                            let over_tr_ns = timings[1]
+                            let copy_ns = timings[2]
 
                             let t3 = std.sys.Clock.now()
-                            let out_ktx = ktx2info.write_ktx2(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, cur.view_of())?
+                            let out_ktx = ktx2info.write_ktx2_levels(
+                                ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels)?
                             let container_ns = std.sys.Clock.now().wrapping_sub(t3)
 
                             let t4 = std.sys.Clock.now()
@@ -123,7 +146,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
                             totals.push(pipe_ns)
 
                             if run == runs {
-                                let rgba = png.bc3_to_rgba(cur.view_of(), bh.pixel_width, bh.pixel_height)?
+                                let rgba = png.bc3_to_rgba(levels[0].view_of(), bh.pixel_width, bh.pixel_height)?
                                 let pngf = png.png_encode(bh.pixel_width, bh.pixel_height, rgba.view_of())?
                                 std.sys.Fs.write(png_path, pngf)?
                             }
@@ -137,7 +160,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
                     continue(c + 1)
                 }
             }
-            report.push("\nartifacts: output/composite_n{5,10,15,20}.ktx2 + .png\n")
+            report.push("\nartifacts: output/composite_n{5,10,15,20}.ktx2 (all levels) + level-0 .png\n")
             std.sys.write_text("output/bench_results.txt", report)?
             std.sys.Stdio.write_out(report)?
             0
@@ -148,13 +171,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
 test "composites overlays over a real base end to end" {
     provide { ktx2tc.Transcoder, std.sys.SystemFs } {
         let base = std.sys.Fs.read("testdata/test_uastc.ktx2")?
-        let over = std.sys.Fs.read("testdata/red_checker.ktx2")?
+        let over = std.sys.Fs.read("testdata/mip_overlay.ktx2")?
         let bh = ktx2info.parse_header(base)?
-        let cur = ktx2tc.transcode_level_fmt(base, 0, ktx2tc.FMT_BC3)?
-        let over_blocks = ktx2tc.transcode_level_fmt(over, 0, ktx2tc.FMT_BC3)?
-        let step = ktx2copy.block_copy_bc3(cur.view_of(), over_blocks.view_of())?
-        assert step.len() == 65536
-        let out = ktx2info.write_ktx2(ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, step.view_of())?
+        let levels = ktx2copy.compose_bc3_levels(base, over)?
+        assert levels.len() == 9
+        let out = ktx2info.write_ktx2_levels(
+            ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels)?
         assert ktx2info.has_identifier(out)
+        let out_h = ktx2info.parse_header(out)?
+        assert out_h.level_count == 9
     }
 }
