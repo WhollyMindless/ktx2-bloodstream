@@ -31,7 +31,9 @@ import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 
 const COUNT = 20;
 const COMBOS = [5, 10, 15, 20];
-const RUNS = 5;
+const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+const RUNS = IS_MOBILE ? 1 : 5;
+const RUN_LABEL = RUNS === 1 ? '1 run' : `${RUNS} runs`;
 const NORMAL_KEY = 0x8080FF;
 const NORMAL_TOLERANCE = 8;
 const state = { exports: null, mem: null };
@@ -258,9 +260,17 @@ async function mergeMap(name, benchmark) {
 }
 
 async function loadBenchmarkInputs() {
-  const base = await fetchBytes('../testdata/bench_base.ktx2');
-  const overlays = await Promise.all(Array.from({ length: COUNT }, (_, i) =>
-    fetchBytes(`../testdata/color_overlay_${String(i).padStart(2, '0')}.ktx2`)));
+  let loaded = 0;
+  const overlayPromises = Array.from({ length: COUNT }, (_, i) =>
+    fetchBytes(`../testdata/color_overlay_${String(i).padStart(2, '0')}.ktx2`).then(bytes => {
+      loaded += 1;
+      status.textContent = `Loading benchmark overlays: ${loaded}/${COUNT}…`;
+      return bytes;
+    }));
+  const [base, overlays] = await Promise.all([
+    fetchBytes('../testdata/bench_base.ktx2'),
+    Promise.all(overlayPromises),
+  ]);
   return { base, overlays };
 }
 
@@ -298,11 +308,6 @@ async function main() {
 
   const { base, overlays } = benchmark;
   const combos = [];
-  for (const count of COMBOS) {
-    status.textContent = `Merging combo: base + ${count} overlays…`;
-    const result = await merge(base, overlays.slice(0, count), false);
-    combos.push({ count, written: result.written, latencyMs: result.latencyMs, prepareMs: result.prepareMs, totalMs: result.totalMs, minMs: result.minMs, maxMs: result.maxMs, runs: result.runs });
-  }
 
   status.textContent = 'Loading WASM textures into Three.js…';
   const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -362,10 +367,29 @@ async function main() {
 
   const formatMs = (value) => value < 0.01 ? '<0.01 ms' : `${value.toFixed(2)} ms`;
   const mapLines = [
-    `albedo (20 overlays, ${RUNS} runs): ${formatMs(albedoResult.latencyMs)} WASM avg`,
-    `normal keyOn=0x8080FF (1 overlay, ${RUNS} runs): ${formatMs(normalResult.latencyMs)} WASM avg`,
-    `metallic/roughness G=roughness B=metalness (1 overlay, ${RUNS} runs): ${formatMs(metallicResult.latencyMs)} WASM avg`,
+    `albedo (20 overlays, ${RUN_LABEL}): ${formatMs(albedoResult.latencyMs)} WASM avg`,
+    `normal keyOn=0x8080FF (1 overlay, ${RUN_LABEL}): ${formatMs(normalResult.latencyMs)} WASM avg`,
+    `metallic/roughness G=roughness B=metalness (1 overlay, ${RUN_LABEL}): ${formatMs(metallicResult.latencyMs)} WASM avg`,
   ];
+
+  function animate() {
+    requestAnimationFrame(animate);
+    cube.rotation.y += 0.005;
+    renderer.render(scene, camera);
+  }
+  animate();
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+  for (const count of COMBOS) {
+    status.textContent = count === COUNT
+      ? `Reusing albedo result for base + ${count} overlays…`
+      : `Merging combo: base + ${count} overlays…`;
+    const result = count === COUNT
+      ? albedoResult
+      : await merge(base, overlays.slice(0, count), false);
+    combos.push({ count, written: result.written, latencyMs: result.latencyMs, prepareMs: result.prepareMs, totalMs: result.totalMs, minMs: result.minMs, maxMs: result.maxMs, runs: result.runs });
+  }
+
   const comboLines = combos.map(combo =>
     `${combo.count} overlays: ${formatMs(combo.latencyMs)} WASM + ${formatMs(combo.prepareMs)} setup = ${formatMs(combo.totalMs)} total avg`);
   status.textContent = [
@@ -384,18 +408,12 @@ async function main() {
       metallicRoughness: metallicResult.latencyMs,
     },
     combos,
+    runs: RUNS,
     format: albedo.format,
     normalFormat: normal.format,
     normalColorSpace: normal.colorSpace,
   };
   window.wasmViewerReady = true;
-
-  function animate() {
-    requestAnimationFrame(animate);
-    cube.rotation.y += 0.005;
-    renderer.render(scene, camera);
-  }
-  animate();
 }
 
 window.wasmViewer = { initModule, merge };

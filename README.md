@@ -101,7 +101,7 @@ Open `http://127.0.0.1:8000/bench/three_viewer.html`. The page loads `bench/ktx2
 
 ## GitHub Pages demo
 
-The planned fixed-input demo URL is [abogartz.github.io/ktx2-bloodstream/bench/three_viewer.html](https://abogartz.github.io/ktx2-bloodstream/bench/three_viewer.html). It becomes live after the repository is pushed and the Pages workflow runs. In GitHub, set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. The workflow in `.github/workflows/pages.yml` packages the viewer, WASM module, and fixed benchmark inputs; it does not rebuild or precomposite the textures.
+The fixed-input demo is [abogartz.github.io/ktx2-bloodstream/bench/three_viewer.html](https://abogartz.github.io/ktx2-bloodstream/bench/three_viewer.html). In GitHub, **Settings → Pages → Build and deployment → Source** is set to **GitHub Actions**. The workflow in `.github/workflows/pages.yml` packages the viewer, WASM module, and fixed benchmark inputs; it does not rebuild or precomposite the textures. Mobile browsers use one timed run plus one warm-up per merge; desktop browsers use five timed runs plus one warm-up. The cube renders before the remaining combo benchmarks, and the 20-overlay combo reuses the albedo measurement. The initial fixed-input download is still about 93 MB.
 
 ## Repository contents
 
