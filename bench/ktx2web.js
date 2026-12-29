@@ -49,7 +49,7 @@ export async function createCompositor(
     },
   };
 
-  const response = await fetch(url, { cache: 'no-store' });
+  const response = await fetch(url);
   if (!response.ok) throw new Error(`WASM fetch failed: HTTP ${response.status}`);
   const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), imports);
   const wasm = instance.exports;

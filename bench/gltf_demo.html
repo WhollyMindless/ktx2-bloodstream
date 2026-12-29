@@ -72,6 +72,19 @@
     const composite = makeView('composite');
     const fastComposite = makeView('fastComposite');
     const views = [original, composite, fastComposite];
+    let renderQueued = false;
+
+    function requestRender() {
+      if (renderQueued) return;
+      renderQueued = true;
+      requestAnimationFrame(() => {
+        renderQueued = false;
+        for (const view of views) {
+          view.controls.update();
+          view.renderer.render(view.scene, view.camera);
+        }
+      });
+    }
 
     function resizeView(view) {
       const width = Math.max(1, view.host.clientWidth);
@@ -83,6 +96,7 @@
 
     function resizeAll() {
       for (const view of views) resizeView(view);
+      requestRender();
     }
 
     addEventListener('resize', resizeAll);
@@ -90,7 +104,7 @@
     requestAnimationFrame(resizeAll);
 
     async function fetchBytes(path) {
-      const response = await fetch(path, { cache: 'no-store' });
+      const response = await fetch(path);
       if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
       return new Uint8Array(await response.arrayBuffer());
     }
@@ -106,15 +120,22 @@
       }
     }
 
+    const albedoPath = '../testdata/dining_table/ktx2/dining_table_diff_1k.ktx2';
     const overlayPaths = [
       'blood_cloth_1k', 'blood_cloth_02_1k', 'blood_cloth_03_1k', 'blood_cloth_04_1k',
       'blood_cloth_05_1k', 'blood_cloth_06_1k',
       'slime_cloth_01_1k', 'slime_cloth_02_1k', 'slime_cloth_03_1k', 'slime_cloth_04_1k',
     ].map(name => `../testdata/dining_table/ktx2/${name}.ktx2`);
+    let albedoBytesPromise;
+
+    function loadAlbedoBytes() {
+      if (!albedoBytesPromise) albedoBytesPromise = fetchBytes(albedoPath);
+      return albedoBytesPromise;
+    }
 
     async function loadOriginalAlbedo(view) {
       const fetchStart = performance.now();
-      const bytes = await fetchBytes('../testdata/dining_table/ktx2/dining_table_diff_1k.ktx2');
+      const bytes = await loadAlbedoBytes();
       const fetchMs = performance.now() - fetchStart;
       const transcodeStart = performance.now();
       const texture = await makeTexture(view, bytes);
@@ -128,7 +149,7 @@
         compositeAssetsPromise = (async () => {
           const fetchStart = performance.now();
           const inputsPromise = Promise.all([
-            fetchBytes('../testdata/dining_table/ktx2/dining_table_diff_1k.ktx2'),
+            loadAlbedoBytes(),
             ...overlayPaths.map(path => fetchBytes(path)),
           ]).then(inputs => ({ inputs, fetchMs: performance.now() - fetchStart }));
 
@@ -192,6 +213,7 @@
         for (const target of views) {
           if (target !== source) syncCamera(source, target);
         }
+        requestRender();
       });
     }
 
@@ -250,6 +272,7 @@
           `Shared inputs: fetch ${assets.fetchMs.toFixed(1)} ms + WASM init ${assets.wasmInitMs.toFixed(1)} ms`,
           `Rotate any view — fast path copies opaque blocks only`,
         ].join('\n');
+        requestRender();
       } catch (error) {
         status.textContent = `Could not load the demo: ${error}`;
         console.error(error);
@@ -257,15 +280,6 @@
     }
 
     loadDemo();
-
-    function animate() {
-      requestAnimationFrame(animate);
-      for (const view of views) {
-        view.controls.update();
-        view.renderer.render(view.scene, view.camera);
-      }
-    }
-    animate();
   </script>
 </body>
 </html>
