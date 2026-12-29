@@ -1,0 +1,745 @@
+namespace ktx2uastcfull
+
+// Experimental, allocation-based UASTC decoder. The tables below are the
+// small mode and partition tables from the UASTC specification; endpoint
+// unquantization is evaluated directly instead of using Basis's large cache.
+
+@derive(Copy)
+pub struct Color {
+    r: u64,
+    g: u64,
+    b: u64,
+    a: u64,
+}
+
+@derive(Copy)
+priv struct DecodeColor {
+    r: u32,
+    g: u32,
+    b: u32,
+    a: u32,
+}
+
+priv const MODE_INFO: [u64; 128] = [
+    0x325AA24B, 0x6D671E80, 0x315B226A, 0x6DCE9EA3,
+    0x325AA24B, 0x69692EEF, 0x3166E26C, 0x6D989EA7,
+    0x325AA24B, 0x6D575E92, 0x315B226A, 0x6D68DEA5,
+    0x325AA24B, 0x7168AEAE, 0x3166E26C, 0x7190AEA9,
+    0x325AA24B, 0x6D671E80, 0x315B226A, 0x6D989EA4,
+    0x325AA24B, 0x69A8AED0, 0x3166E26C, 0x100000A8,
+    0x325AA24B, 0x6D575E92, 0x315B226A, 0x6E649EA6,
+    0x325AA24B, 0x6D90DEA2, 0x3166E26C, 0x72686EAD,
+    0x325AA24B, 0x6D671E80, 0x315B226A, 0x6DCE9EA3,
+    0x325AA24B, 0x6A68AED1, 0x3166E26C, 0x6D989EA7,
+    0x325AA24B, 0x6D575E92, 0x315B226A, 0x6D68DEA5,
+    0x325AA24B, 0x7168AEAE, 0x3166E26C, 0x7190AEA9,
+    0x325AA24B, 0x6D671E80, 0x315B226A, 0x6D989EA4,
+    0x325AA24B, 0x6D689EC1, 0x3166E26C, 0x100000A8,
+    0x325AA24B, 0x6D575E92, 0x315B226A, 0x6E649EA6,
+    0x325AA24B, 0x6D90DEA2, 0x3166E26C, 0x72686EAD,
+    0x325AA24B, 0x6D671E80, 0x315B226A, 0x6DCE9EA3,
+    0x325AA24B, 0x13, 0x3166E26C, 0x6D989EA7,
+    0x325AA24B, 0x6D575E92, 0x315B226A, 0x6D68DEA5,
+    0x325AA24B, 0x7168AEAE, 0x3166E26C, 0x7190AEA9,
+    0x325AA24B, 0x6D671E80, 0x315B226A, 0x6D989EA4,
+    0x325AA24B, 0x69A8AED0, 0x3166E26C, 0x100000A8,
+    0x325AA24B, 0x6D575E92, 0x315B226A, 0x6E649EA6,
+    0x325AA24B, 0x6D90DEA2, 0x3166E26C, 0x72686EAD,
+    0x325AA24B, 0x6D671E80, 0x315B226A, 0x6DCE9EA3,
+    0x325AA24B, 0x6A68AED1, 0x3166E26C, 0x6D989EA7,
+    0x325AA24B, 0x6D575E92, 0x315B226A, 0x6D68DEA5,
+    0x325AA24B, 0x7168AEAE, 0x3166E26C, 0x7190AEA9,
+    0x325AA24B, 0x6D671E80, 0x315B226A, 0x6D989EA4,
+    0x325AA24B, 0x6D689EC1, 0x3166E26C, 0x100000A8,
+    0x325AA24B, 0x6D575E92, 0x315B226A, 0x6E649EA6,
+    0x325AA24B, 0x6D90DEA2, 0x3166E26C, 0x72686EAD,
+]
+
+// bits, trits and quints for each ASTC endpoint range.
+priv const BISE_BITS: [u64; 21] = [1, 0, 2, 0, 1, 3, 1, 2, 4, 2, 3, 5, 3, 4, 6, 4, 5, 7, 5, 6, 8]
+priv const BISE_TRITS: [u64; 21] = [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]
+priv const BISE_QUINTS: [u64; 21] = [0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0]
+priv const UNQUANT_C: [u64; 21] = [0, 0, 0, 0, 204, 0, 113, 93, 0, 54, 44, 0, 26, 22, 0, 13, 11, 0, 6, 5, 0]
+
+// Each 16-texel partition is packed as eight 2-bit fields. This avoids
+// embedding nearly a kilobyte of byte tables while preserving exact lookup.
+priv const PATTERNS2: [u64; 30] = [
+    0x50505050, 0x40404040, 0x01010101, 0x54505040, 0x05151555, 0x55545450,
+    0x00010515, 0x01051555, 0x50400000, 0x00000105, 0x55544000, 0x01155555,
+    0x00000115, 0x00005555, 0x55555500, 0x00555555, 0x55551501, 0x40545555,
+    0x00405054, 0x00004050, 0x15050100, 0x50545555, 0x15050501, 0x00404050,
+    0x50545455, 0x14141414, 0x55000055, 0x11111111, 0x00550055, 0x05145041,
+]
+priv const PATTERNS3: [u64; 11] = [
+    0xA5A50000, 0xAA005555, 0xAA000055, 0x0000AA55, 0x25252525, 0x94949494,
+    0x58585858, 0x56560202, 0x92929292, 0x55AA0055, 0xA05050A0,
+]
+priv const PATTERNS7: [u64; 19] = [
+    0x00005500, 0x10101010, 0x00010505, 0x50504000, 0x55005555, 0x04040404,
+    0x55555040, 0x50505054, 0x05500005, 0x00005454, 0x15150000, 0x05000005,
+    0x00005054, 0x55554000, 0x14555555, 0x01050505, 0x01015555, 0x01051450,
+    0x00005455,
+]
+
+priv const WEIGHTS1: [u32; 2] = [0, 64]
+priv const WEIGHTS2: [u32; 4] = [0, 21, 43, 64]
+priv const WEIGHTS3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64]
+priv const WEIGHTS4: [u32; 16] = [0, 4, 8, 12, 17, 21, 25, 29, 35, 39, 43, 47, 52, 56, 60, 64]
+priv const WEIGHTS5: [u32; 32] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64]
+
+@inline
+priv fn read_bits_words(lo: u64, hi: u64, start: u64, count: u64) -> u64 fails { std.Malformed } {
+    if start > 128 || count > 128 - start || count > 8 {
+        fail std.Malformed { at: start }
+    }
+    if count == 0 {
+        return 0
+    }
+    let mask = (1 << count) - 1
+    let value = if start < 64 {
+        let shifted = lo >> start
+        if start + count > 64 {
+            shifted | (hi << (64 - start))
+        } else {
+            shifted
+        }
+    } else {
+        hi >> (start - 64)
+    }
+    value & mask
+}
+
+@inline
+priv fn partition_for(mode: u64, common: u64, subsets: u64) -> u64 {
+    if subsets == 1 {
+        0
+    } else if mode == 3 {
+        PATTERNS3[common]
+    } else if mode == 7 {
+        PATTERNS7[common]
+    } else {
+        PATTERNS2[common]
+    }
+}
+
+priv fn first_anchor(subset: u64, pattern: u64) -> u64 {
+    loop (i: u64 = 0, anchor: u64 = 0, found: bool = false) {
+        if i >= 16 {
+            break anchor
+        } else {
+            let p = (pattern >> (i * 2)) & 3
+            if !found && p == subset {
+                continue(i + 1, i, true)
+            } else {
+                continue(i + 1, anchor, found)
+            }
+        }
+    }
+}
+
+@inline
+priv fn is_anchor(texel: u64, pattern: u64, subsets: u64) -> bool {
+    loop (subset: u64 = 0, result: bool = false) {
+        if subset >= subsets {
+            break result
+        } else if first_anchor(subset, pattern) == texel {
+            break true
+        } else {
+            continue(subset + 1, result)
+        }
+    }
+}
+
+priv fn unquant_pattern(range: u64) -> str {
+    match range {
+        4 => "000000000",
+        6 => "000000000",
+        7 => "b000b0bb0",
+        9 => "b0000bb00",
+        10 => "cb000cbcb",
+        12 => "cb0000cbc",
+        13 => "dcb000dcb",
+        15 => "dcb0000dc",
+        16 => "edcb000ed",
+        18 => "edcb0000e",
+        19 => "fedcb000f",
+        _ => "",
+    }
+}
+
+@inline
+priv fn unquant_endpoint(packed: u64, range: u64) -> u64 {
+    let bits = BISE_BITS[range]
+    let trits = BISE_TRITS[range]
+    let quints = BISE_QUINTS[range]
+    if trits == 0 && quints == 0 {
+        loop (bits_left: u64 = 8, value: u64 = 0) {
+            if bits_left == 0 {
+                break value
+            } else {
+                let n = std.num.min(bits_left, bits)
+                let v = packed
+                if n < bits {
+                    v = v >> (bits - n)
+                }
+                continue(bits_left - n, value | (v << (bits_left - n)))
+            }
+        }
+    } else {
+        let packed_bits = packed & ((1 << bits) - 1)
+        let d = packed >> bits
+        let a = if (packed_bits & 1) != 0 { 511 } else { 0 }
+        let pattern = unquant_pattern(range)
+        loop (i: u64 = 0, b: u64 = 0) {
+            if i >= 9 {
+                let value = ((d * UNQUANT_C[range] + b) ^ a)
+                break (a & 0x80) | (value >> 2)
+            } else {
+                let c = pattern.byte(i)
+                let next_b = if c != 48 {
+                    let bit_index = (c - 97).to_u64()
+                    (packed_bits >> bit_index) & 1
+                } else {
+                    0
+                }
+                continue(i + 1, (b << 1) | next_b)
+            }
+        }
+    }
+}
+
+@inline
+priv fn weight_value(weight_bits: u64, index: u64) -> u32 {
+    if weight_bits == 1 {
+        WEIGHTS1[index]
+    } else if weight_bits == 2 {
+        WEIGHTS2[index]
+    } else if weight_bits == 3 {
+        WEIGHTS3[index]
+    } else if weight_bits == 4 {
+        WEIGHTS4[index]
+    } else {
+        WEIGHTS5[index]
+    }
+}
+
+@inline
+priv fn interpolate(low: u32, high: u32, weight: u32) -> u32 {
+    let l = (low << 8) | low
+    let h = (high << 8) | high
+    (((l * (64 - weight) + h * weight + 32) >> 6) >> 8)
+}
+
+@inline
+priv fn endpoint_component(endpoints: [u32], base: u64, comps: u64, comp: u64, high: u64) -> u32 {
+    let side = if high == 0 { 0 } else { 1 }
+    if comps == 2 {
+        if comp < 3 {
+            endpoints[base + side]
+        } else {
+            endpoints[base + 2 + side]
+        }
+    } else if comp < comps {
+        endpoints[base + comp * 2 + side]
+    } else {
+        255
+    }
+}
+
+@inline
+priv fn interpolated_color(endpoints: [u32], base: u64, comps: u64, weight: u32) -> DecodeColor {
+    let r0 = endpoint_component(endpoints, base, comps, 0, 0)
+    let r1 = endpoint_component(endpoints, base, comps, 0, 1)
+    let g0 = endpoint_component(endpoints, base, comps, 1, 0)
+    let g1 = endpoint_component(endpoints, base, comps, 1, 1)
+    let b0 = endpoint_component(endpoints, base, comps, 2, 0)
+    let b1 = endpoint_component(endpoints, base, comps, 2, 1)
+    let a0 = endpoint_component(endpoints, base, comps, 3, 0)
+    let a1 = endpoint_component(endpoints, base, comps, 3, 1)
+    DecodeColor {
+        r: interpolate(r0, r1, weight),
+        g: interpolate(g0, g1, weight),
+        b: interpolate(b0, b1, weight),
+        a: interpolate(a0, a1, weight),
+    }
+}
+
+priv fn decode_block_from_info(info: BlockInfo, mut out: [u8]) -> [u32; 18] fails { std.Malformed } {
+    if out.len() < 64 {
+        fail std.Malformed { at: 0 }
+    }
+    if info.mode == 8 {
+        for i in 0..16 {
+            out[i * 4] = info.solid.r.to_u8()
+            out[i * 4 + 1] = info.solid.g.to_u8()
+            out[i * 4 + 2] = info.solid.b.to_u8()
+            out[i * 4 + 3] = info.solid.a.to_u8()
+        }
+        return [0; 18]
+    }
+    let subsets = info.subsets
+    let planes = info.planes
+    let comps = info.comps
+    let weight_bits = info.weight_bits
+    let endpoint_range = info.endpoint_range
+    let pattern = partition_for(info.mode, info.common, subsets)
+    let unquantized: [u32; 18] = [0; 18]
+    for i in 0..(comps * 2 * subsets) {
+        unquantized[i] = unquant_endpoint(info.endpoints[i], endpoint_range).to_u32()
+    }
+    for i in 0..16 {
+        let c = if planes == 1 {
+            let subset = if subsets == 1 { 0 } else { (pattern >> (i * 2)) & 3 }
+            interpolated_color(
+                unquantized, subset * comps * 2, comps,
+                weight_value(weight_bits, info.weights[i]))
+        } else {
+            let c0 = interpolated_color(
+                unquantized, 0, comps, weight_value(weight_bits, info.weights[i * 2]))
+            let c1 = interpolated_color(
+                unquantized, 0, comps, weight_value(weight_bits, info.weights[i * 2 + 1]))
+            DecodeColor {
+                r: if info.ccs == 0 { c1.r } else { c0.r },
+                g: if info.ccs == 1 { c1.g } else { c0.g },
+                b: if info.ccs == 2 { c1.b } else { c0.b },
+                a: if info.ccs == 3 { c1.a } else { c0.a },
+            }
+        }
+        out[i * 4] = c.r.to_u8()
+        out[i * 4 + 1] = c.g.to_u8()
+        out[i * 4 + 2] = c.b.to_u8()
+        out[i * 4 + 3] = c.a.to_u8()
+    }
+    unquantized
+}
+
+pub fn decode_block(block: [u8], mut out: [u8]) fails { std.Malformed } {
+    if block.len() != 16 {
+        fail std.Malformed { at: 0 }
+    }
+    let info = parse_block_info(block)?
+    let _ = decode_block_from_info(info, mut out)?
+}
+
+pub fn decode_rgba(blocks: [u8], width: u64, height: u64, mut out: [u8]) fails { std.Malformed } {
+    if width == 0 || height == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    let bx = (width + 3) / 4
+    let by = (height + 3) / 4
+    if blocks.len() < bx * by * 16 || out.len() < width * height * 4 {
+        fail std.Malformed { at: 0 }
+    }
+    let pixels: [u8; 64] = [0; 64]
+    for block_index in 0..(bx * by) {
+        let at = block_index * 16
+        decode_block(blocks[at..at + 16], mut pixels)?
+        let block_x = (block_index % bx) * 4
+        let block_y = (block_index / bx) * 4
+        for y in 0..4 {
+            for x in 0..4 {
+                let px = block_x + x
+                let py = block_y + y
+                if px < width && py < height {
+                    let source = (y * 4 + x) * 4
+                    let target = (py * width + px) * 4
+                    out[target] = pixels[source]
+                    out[target + 1] = pixels[source + 1]
+                    out[target + 2] = pixels[source + 2]
+                    out[target + 3] = pixels[source + 3]
+                }
+            }
+        }
+    }
+}
+
+pub struct BlockInfo {
+    mode: u64,
+    common: u64,
+    solid: Color,
+    endpoints: [u64; 18],
+    weights: [u64; 64],
+    subsets: u64,
+    planes: u64,
+    comps: u64,
+    weight_bits: u64,
+    endpoint_range: u64,
+    ccs: u64,
+    hint0: bool,
+    hint1: bool,
+}
+
+pub fn parse_block_info(block: [u8]) -> BlockInfo fails { std.Malformed } {
+    if block.len() != 16 {
+        fail std.Malformed { at: 0 }
+    }
+    let lo = std.bytes.load_u64_le(block, 0)
+    let hi = std.bytes.load_u64_le(block, 8)
+    let mode_info = MODE_INFO[block[0].to_u64() & 127]
+    let mode = mode_info & 31
+    if mode >= 19 {
+        fail std.Malformed { at: 0 }
+    }
+    if mode == 8 {
+        let c = Color {
+            r: read_bits_words(lo, hi, 5, 8)?,
+            g: read_bits_words(lo, hi, 13, 8)?,
+            b: read_bits_words(lo, hi, 21, 8)?,
+            a: read_bits_words(lo, hi, 29, 8)?,
+        }
+        return BlockInfo {
+            mode: mode, common: 0, solid: c,
+            endpoints: [0; 18], weights: [0; 64],
+            subsets: 0, planes: 0, comps: 4, weight_bits: 0,
+            endpoint_range: 0, ccs: 0, hint0: false, hint1: false,
+        }
+    }
+    let packed_mode = mode_info >> 5
+    let huff_bits = packed_mode & 15
+    let hint0 = if ((packed_mode >> 24) & 1) != 0 {
+        read_bits_words(lo, hi, huff_bits, 1)? != 0
+    } else {
+        false
+    }
+    let hint1_at = huff_bits + (if ((packed_mode >> 24) & 1) != 0 { 1 } else { 0 })
+    let hint1 = if ((packed_mode >> 25) & 1) != 0 {
+        read_bits_words(lo, hi, hint1_at, 1)? != 0
+    } else {
+        false
+    }
+    let subsets = (packed_mode >> 17) & 3
+    let planes = (packed_mode >> 19) & 3
+    let comps = (packed_mode >> 21) & 7
+    let weight_bits = (packed_mode >> 9) & 7
+    let endpoint_range = (packed_mode >> 12) & 31
+    let bit_ofs = huff_bits + ((packed_mode >> 4) & 31)
+    let common: u64 = 0
+    if mode == 2 || mode == 4 || mode == 7 || mode == 9 || mode == 16 {
+        common = read_bits_words(lo, hi, bit_ofs, 5)?
+        if common >= 30 {
+            fail std.Malformed { at: bit_ofs }
+        }
+    } else if mode == 3 {
+        common = read_bits_words(lo, hi, bit_ofs, 4)?
+        if common >= 11 {
+            fail std.Malformed { at: bit_ofs }
+        }
+    }
+    let after_common = bit_ofs + (if mode == 2 || mode == 4 || mode == 7 || mode == 9 || mode == 16 {
+        5
+    } else if mode == 3 {
+        4
+    } else {
+        0
+    })
+    let ccs: u64 = 0
+    if mode == 6 || mode == 11 || mode == 13 {
+        ccs = read_bits_words(lo, hi, after_common, 2)?
+    } else if mode == 17 {
+        ccs = 3
+    }
+    let endpoint_start = after_common + (if mode == 6 || mode == 11 || mode == 13 { 2 } else { 0 })
+    let total_values = comps * 2 * subsets
+    let ep_bits = BISE_BITS[endpoint_range]
+    let ep_trits = BISE_TRITS[endpoint_range]
+    let ep_quints = BISE_QUINTS[endpoint_range]
+    let total_tqs = if ep_trits != 0 {
+        (total_values + 4) / 5
+    } else if ep_quints != 0 {
+        (total_values + 2) / 3
+    } else {
+        0
+    }
+    let bundle_size = if ep_trits != 0 { 5 } else { 3 }
+    let mul = if ep_trits != 0 { 3 } else { 5 }
+    let tq_values: [u64; 8] = [0; 8]
+    let tq_ofs = loop (i: u64 = 0, at: u64 = endpoint_start) {
+        if i >= total_tqs {
+            break at
+        } else {
+            let num_bits: u64 = if ep_trits != 0 { 8 } else { 7 }
+            if i == total_tqs - 1 {
+                let remaining = total_values - (total_tqs - 1) * bundle_size
+                if ep_trits != 0 {
+                    if remaining == 1 { tq_values[i] = read_bits_words(lo, hi, at, 2)? }
+                    else if remaining == 2 { tq_values[i] = read_bits_words(lo, hi, at, 4)? }
+                    else if remaining == 3 { tq_values[i] = read_bits_words(lo, hi, at, 5)? }
+                    else if remaining == 4 { tq_values[i] = read_bits_words(lo, hi, at, 7)? }
+                    else { tq_values[i] = read_bits_words(lo, hi, at, num_bits)? }
+                } else {
+                    if remaining == 1 { tq_values[i] = read_bits_words(lo, hi, at, 3)? }
+                    else if remaining == 2 { tq_values[i] = read_bits_words(lo, hi, at, 5)? }
+                    else { tq_values[i] = read_bits_words(lo, hi, at, num_bits)? }
+                }
+            } else {
+                tq_values[i] = read_bits_words(lo, hi, at, num_bits)?
+            }
+            continue(i + 1, at + (if i == total_tqs - 1 {
+                if ep_trits != 0 {
+                    let remaining = total_values - (total_tqs - 1) * bundle_size
+                    if remaining == 1 { 2 } else if remaining == 2 { 4 } else if remaining == 3 { 5 } else if remaining == 4 { 7 } else { num_bits }
+                } else {
+                    let remaining = total_values - (total_tqs - 1) * bundle_size
+                    if remaining == 1 { 3 } else if remaining == 2 { 5 } else { num_bits }
+                }
+            } else {
+                num_bits
+            }))
+        }
+    }
+    let endpoints: [u64; 18] = [0; 18]
+    let accum: u64 = 0
+    let accum_remaining: u64 = 0
+    let next_tq: u64 = 0
+    let endpoint_ofs = loop (i: u64 = 0, at: u64 = tq_ofs) {
+        if i >= total_values {
+            break at
+        } else {
+            let value = read_bits_words(lo, hi, at, ep_bits)?
+            let next_at = at + ep_bits
+            if total_tqs != 0 {
+                if accum_remaining == 0 {
+                    accum = tq_values[next_tq]
+                    next_tq += 1
+                    accum_remaining = bundle_size
+                }
+                let v = accum % mul
+                accum = accum / mul
+                accum_remaining -= 1
+                endpoints[i] = value | (v << ep_bits)
+            } else {
+                endpoints[i] = value
+            }
+            continue(i + 1, next_at)
+        }
+    }
+    let weight_count = if planes == 2 { 32 } else { 16 }
+    let weights: [u64; 64] = [0; 64]
+    let pattern = partition_for(mode, common, subsets)
+    let _ = loop (i: u64 = 0, at: u64 = endpoint_ofs) {
+        if i >= weight_count {
+            break at
+        } else {
+            let anchor = if planes == 2 {
+                i < 2
+            } else if subsets == 1 {
+                i == 0
+            } else {
+                is_anchor(i, pattern, subsets)
+            }
+            let n = weight_bits - (if anchor { 1 } else { 0 })
+            weights[i] = read_bits_words(lo, hi, at, n)?
+            continue(i + 1, at + n)
+        }
+    }
+    BlockInfo {
+        mode: mode, common: common, solid: Color { r: 0, g: 0, b: 0, a: 0 },
+        endpoints: endpoints, weights: weights, subsets: subsets, planes: planes,
+        comps: comps, weight_bits: weight_bits, endpoint_range: endpoint_range,
+        ccs: ccs, hint0: hint0, hint1: hint1,
+    }
+}
+
+priv const BC1_WEIGHT1: [u64; 2] = [0, 1]
+priv const BC1_WEIGHT2: [u64; 4] = [0, 2, 3, 1]
+priv const BC1_WEIGHT3: [u64; 8] = [0, 0, 2, 2, 3, 3, 1, 1]
+priv const BC1_WEIGHT4: [u64; 16] = [0, 0, 0, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 1, 1, 1]
+priv const BC1_WEIGHT5: [u64; 32] = [0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1]
+
+@inline
+priv fn bc1_weight(weight_bits: u64, index: u64) -> u64 {
+    if weight_bits == 1 { BC1_WEIGHT1[index] }
+    else if weight_bits == 2 { BC1_WEIGHT2[index] }
+    else if weight_bits == 3 { BC1_WEIGHT3[index] }
+    else if weight_bits == 4 { BC1_WEIGHT4[index] }
+    else { BC1_WEIGHT5[index] }
+}
+
+priv fn put16(mut out: [u8], at: u64, value: u64) {
+    out[at] = (value & 0xFF).to_u8()
+    out[at + 1] = ((value >> 8) & 0xFF).to_u8()
+}
+
+@inline
+priv fn pack_scaled_rgb(r: u64, g: u64, b: u64) -> u64 {
+    let rr = (r * 31 + 127) / 255
+    let gg = (g * 63 + 127) / 255
+    let bb = (b * 31 + 127) / 255
+    (bb & 31) | ((gg & 63) << 5) | ((rr & 31) << 11)
+}
+
+@inline
+priv fn encode_hint0(info: BlockInfo, unquantized: [u32; 18], mut out: [u8], at: u64) fails { std.Malformed } {
+    if out.len() < at + 8 {
+        fail std.Malformed { at: 0 }
+    }
+    let low: u64 = 0
+    let high: u64 = 0
+    if info.comps == 2 {
+        let l = unquantized[0].to_u64()
+        let h = unquantized[1].to_u64()
+        low = pack_scaled_rgb(l, l, l)
+        high = pack_scaled_rgb(h, h, h)
+    } else {
+        low = pack_scaled_rgb(
+            unquantized[0].to_u64(),
+            unquantized[2].to_u64(),
+            unquantized[4].to_u64())
+        high = pack_scaled_rgb(
+            unquantized[1].to_u64(),
+            unquantized[3].to_u64(),
+            unquantized[5].to_u64())
+    }
+    let invert: bool = false
+    if low == high {
+        let adjusted = if high > 0 { high - 1 } else { 0 }
+        put16(mut out, at, if high > 0 { low } else { 1 })
+        put16(mut out, at + 2, adjusted)
+        for i in 0..4 {
+            out[at + 4 + i] = if high > 0 { 0 } else { 0x55 }
+        }
+        return
+    }
+    if low < high {
+        invert = true
+        put16(mut out, at, high)
+        put16(mut out, at + 2, low)
+    } else {
+        put16(mut out, at, low)
+        put16(mut out, at + 2, high)
+    }
+    let plane_shift = info.planes - 1
+    let packed = loop (i: u64 = 16, value: u64 = 0) {
+        if i == 0 {
+            break value
+        } else {
+            let p = i - 1
+            let mapped = bc1_weight(info.weight_bits, info.weights[p << plane_shift])
+            let s = if invert { mapped ^ 1 } else { mapped }
+            continue(i - 1, (value << 2) | s)
+        }
+    }
+    for i in 0..4 {
+        out[at + 4 + i] = ((packed >> (i * 8)) & 0xFF).to_u8()
+    }
+}
+
+@inline
+priv fn hint1_selector_word(info: BlockInfo) -> u64 {
+    let plane_shift = info.planes - 1
+    loop (i: u64 = 16, value: u64 = 0) {
+        if i == 0 {
+            break value
+        } else {
+            let p = i - 1
+            let mapped = bc1_weight(info.weight_bits, info.weights[p << plane_shift])
+            continue(i - 1, (value << 2) | mapped)
+        }
+    }
+}
+
+@inline
+pub fn encode_bc3_block(block: [u8], mut out: [u8], at: u64) fails { std.Malformed } {
+    if block.len() != 16 || out.len() < at + 16 {
+        fail std.Malformed { at: 0 }
+    }
+    if ktx2uastc.is_solid(block) {
+        ktx2uastc.encode_solid_bc3(block, mut out, at)?
+        return
+    }
+    let info = parse_block_info(block)?
+    let rgba: [u8; 64] = [0; 64]
+    let unquantized = decode_block_from_info(info, mut rgba)?
+    ktx2bc.encode_bc4(rgba, mut out, at)?
+    if info.hint0 {
+        encode_hint0(info, unquantized, mut out, at + 8)?
+    } else if info.hint1 {
+        ktx2bc.encode_bc1(
+            rgba, mut out, at + 8,
+            ktx2bc.ENCODE_BC1_USE_SELECTORS, hint1_selector_word(info))?
+    } else {
+        ktx2bc.encode_bc1(rgba, mut out, at + 8, 0, 0)?
+    }
+}
+
+pub fn encode_bc3_block_decoded(
+        block: [u8], info: BlockInfo, rgba: [u8], unquantized: [u32; 18], mut out: [u8], at: u64
+) fails { std.Malformed } {
+    if block.len() != 16 || out.len() < at + 16 {
+        fail std.Malformed { at: 0 }
+    }
+    ktx2bc.encode_bc4(rgba, mut out, at)?
+    if info.hint0 {
+        encode_hint0(info, unquantized, mut out, at + 8)?
+    } else if info.hint1 {
+        ktx2bc.encode_bc1(
+            rgba, mut out, at + 8,
+            ktx2bc.ENCODE_BC1_USE_SELECTORS, hint1_selector_word(info))?
+    } else {
+        ktx2bc.encode_bc1(rgba, mut out, at + 8, 0, 0)?
+    }
+}
+
+pub fn decode_block_with_info(
+        block: [u8], info: BlockInfo, mut out: [u8]
+) -> [u32; 18] fails { std.Malformed } {
+    decode_block_from_info(info, mut out)?
+}
+
+pub fn decode_bc3(blocks: [u8], width: u64, height: u64, mut out: [u8]) fails { std.Malformed } {
+    let bx = (width + 3) / 4
+    let by = (height + 3) / 4
+    if width == 0 || height == 0 || out.len() < bx * by * 16 {
+        fail std.Malformed { at: 0 }
+    }
+    for block_index in 0..(bx * by) {
+        let at = block_index * 16
+        encode_bc3_block(blocks[at..at + 16], mut out, at)?
+    }
+}
+
+test "solid mode still decodes to RGBA32" {
+    let block: Vec<u8> = [0x17, 0x10, 0x10, 0xF0, 0x1F, 0x40, 0x08, 0x01, 0, 0, 0, 0, 0, 0, 0, 0]
+    let rgba: Vec<u8> = Vec.filled(64, 0)
+    decode_block(block.view_of(), mut rgba.view_of_mut())?
+    for i in 0..16 {
+        assert rgba[i * 4] == 128 && rgba[i * 4 + 1] == 128
+        assert rgba[i * 4 + 2] == 128 && rgba[i * 4 + 3] == 255
+    }
+}
+
+test "metadata preserves the reference mode-six block" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let header = ktx2info.parse_header(data.view_of())?
+        let levels = ktx2info.parse_levels(data.view_of(), header)?
+        let level = levels[0]
+        let block = data[level.byte_offset..level.byte_offset + 16]
+        let info = parse_block_info(block)?
+        assert info.mode == 6
+        assert info.endpoints[0] == 131 && info.endpoints[1] == 67
+        assert info.endpoints[2] == 99 && info.endpoints[5] == 3
+        assert info.weights[0] == 0 && info.weights[1] == 1
+        let rgba: Vec<u8> = Vec.filled(64, 0)
+        decode_block(block, mut rgba.view_of_mut())?
+        assert rgba[0] == 242 && rgba[1] == 243 && rgba[2] == 244
+    }
+}
+
+test "all blocks in the UASTC fixture decode to RGBA32" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let header = ktx2info.parse_header(data.view_of())?
+        let levels = ktx2info.parse_levels(data.view_of(), header)?
+        let level = levels[0]
+        let blocks = data[level.byte_offset..level.byte_offset + level.byte_length]
+        let rgba: Vec<u8> = Vec.filled(header.pixel_width * header.pixel_height * 4, 0)
+        decode_rgba(blocks, header.pixel_width, header.pixel_height, mut rgba.view_of_mut())?
+        assert rgba.len() == 256 * 256 * 4
+        for block_index in 0..4096 {
+            let at = block_index * 16
+            let info = parse_block_info(blocks[at..at + 16])?
+            assert info.mode < 19
+        }
+    }
+}

@@ -1,61 +1,166 @@
 namespace ktx2tc
 
-extern service Transcoder {
-    fn size_fmt(data: [u8], level: u32, target_fmt: u32) -> u32 = "ktx2tc_size_fmt"
-    fn transcode_fmt(data: [u8], level: u32, target_fmt: u32, mut out: [u8]) -> u32 = "ktx2tc_transcode_fmt"
-}
-
 pub const FMT_ETC2: u32 = 1
 pub const FMT_BC3: u32 = 3
 pub const FMT_BC7: u32 = 6
 pub const FMT_ASTC_4X4: u32 = 10
 pub const FMT_RGBA32: u32 = 13
 
-pub fn transcode_level_fmt(data: [u8], level: u32, target_fmt: u32) -> Vec<u8> needs { Transcoder } fails { std.Malformed } {
-    let n = Transcoder.size_fmt(data, level, target_fmt)
-    if n == 0 {
+priv fn level_width(header: ktx2info.Header, level: u32) -> u64 {
+    let w = header.pixel_width >> level.to_u64()
+    if w == 0 { 1 } else { w }
+}
+
+priv fn level_height(header: ktx2info.Header, level: u32) -> u64 {
+    let h = header.pixel_height >> level.to_u64()
+    if h == 0 { 1 } else { h }
+}
+
+pub fn level_bytes(data: [u8], header: ktx2info.Header, level: u32) -> [u8] fails { std.Malformed } {
+    if header.vk_format != 0
+       || (header.supercompression_scheme != 0 && header.supercompression_scheme != 2)
+       || header.pixel_depth != 0 || header.layer_count > 1 || header.face_count != 1 {
         fail std.Malformed { at: 0 }
     }
-    let out: Vec<u8> = Vec.filled(n.to_u64(), 0)
-    let ok = Transcoder.transcode_fmt(data, level, target_fmt, mut out)
-    if ok != 1 {
+    if level.to_u64() >= header.level_count {
         fail std.Malformed { at: 0 }
     }
-    out
+    let level_info = ktx2info.parse_level(data, header, level)?
+    if level_info.byte_offset > data.len()
+       || level_info.byte_length > data.len() - level_info.byte_offset {
+        fail std.Malformed { at: 0 }
+    }
+    data[level_info.byte_offset..level_info.byte_offset + level_info.byte_length]
 }
 
-test "transcode_fmt returns 0 for invalid data across the FFI" {
-    provide { Transcoder } {
-        let garbage: Vec<u8> = [1, 2, 3, 4]
-        let out: Vec<u8> = Vec.filled(16, 0)
-        let ok = Transcoder.transcode_fmt(garbage, 0, FMT_BC3, mut out)
-        assert ok == 0
+pub fn decompress_zstd(compressed: [u8], expected: u64) -> Vec<u8> fails { std.Malformed } {
+    let decoder = std.compress.zstd.Decoder.new()
+    let decoded: Vec<u8> = Vec.with_capacity(expected)
+    try {
+        decoder.push(compressed, mut decoded)?
+        let _ = decoder.finish(mut decoded)?
+    } catch {
+        std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt |
+        std.compress.zstd.Error.OutputTooLarge | std.compress.zstd.Error.UnsupportedDict |
+        std.compress.zstd.Error.DictMismatch | std.compress.zstd.Error.WindowTooLarge |
+        std.compress.zstd.Error.ChecksumMismatch | std.compress.zstd.Error.Truncated =>
+            fail std.Malformed { at: 0 },
+    }
+    if decoded.len() != expected {
+        fail std.Malformed { at: 0 }
+    }
+    decoded
+}
+
+priv fn transcode_bytes(encoded: [u8], w: u64, h: u64, target_fmt: u32) -> Vec<u8> fails { std.Malformed } {
+    let bx = (w + 3) / 4
+    let by = (h + 3) / 4
+    let block_count = bx * by
+    if block_count == 0 || block_count > encoded.len() / 16 {
+        fail std.Malformed { at: 0 }
+    }
+    if target_fmt == FMT_BC3 {
+        let out: Vec<u8> = Vec.filled(block_count * 16, 0)
+        ktx2uastcfull.decode_bc3(encoded, w, h, mut out.view_of_mut())?
+        out
+    } else if target_fmt == FMT_RGBA32 {
+        let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+        ktx2uastcfull.decode_rgba(encoded, w, h, mut out.view_of_mut())?
+        out
+    } else {
+        fail std.Malformed { at: target_fmt.to_u64() }
     }
 }
 
-test "transcode_level_fmt rejects invalid KTX2 with Malformed" {
-    provide { Transcoder } {
-        let garbage: Vec<u8> = [1, 2, 3, 4]
-        let failed = try { let _ = transcode_level_fmt(garbage, 0, FMT_BC3)?; false } catch { std.Malformed { .. } => true }
-        assert failed
+pub fn transcode_level_fmt_with_header(
+        data: [u8], header: ktx2info.Header, level: u32, target_fmt: u32
+) -> Vec<u8> fails { std.Malformed } {
+    let encoded = level_bytes(data, header, level)?
+    let w = level_width(header, level)
+    let h = level_height(header, level)
+    if header.supercompression_scheme == 2 {
+        let level_info = ktx2info.parse_level(data, header, level)?
+        let expected = level_info.uncompressed_byte_length
+        let decoded = decompress_zstd(encoded, expected)?
+        transcode_bytes(decoded.view_of(), w, h, target_fmt)?
+    } else {
+        transcode_bytes(encoded, w, h, target_fmt)?
     }
 }
 
-test "transcodes a real KTX2 level 0 to RGBA32 through the FFI" {
-    provide { Transcoder, std.sys.SystemFs } {
+pub fn transcode_level_fmt(data: [u8], level: u32, target_fmt: u32) -> Vec<u8> fails { std.Malformed } {
+    let header = ktx2info.parse_header(data)?
+    transcode_level_fmt_with_header(data, header, level, target_fmt)?
+}
+
+test "pure Blood decodes a real solid UASTC level to BC3 and RGBA32" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/bench_base.ktx2")?
+        let blocks = transcode_level_fmt(data, 0, FMT_BC3)?
+        assert blocks.len() == 262144 * 16
+        assert blocks[0] == 255 && blocks[1] == 255
+        assert blocks[8] == 0x71 && blocks[9] == 0x8B
+        assert blocks[10] == 0x4F && blocks[11] == 0x7C
+        let rgba = transcode_level_fmt(data, 0, FMT_RGBA32)?
+        assert rgba.len() == 2048 * 2048 * 4
+        assert rgba[0] == 128 && rgba[1] == 128 && rgba[2] == 128 && rgba[3] == 255
+    }
+}
+
+test "pure Blood decodes non-solid UASTC to BC3 and RGBA32" {
+    provide { std.sys.SystemFs } {
         let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let bc3 = transcode_level_fmt(data, 0, FMT_BC3)?
+        assert bc3.len() == 65536
+        assert bc3[0] == 255 && bc3[1] == 255
+        assert bc3[8] == 0x9E && bc3[9] == 0xF7
+        assert bc3[10] == 0x9E && bc3[11] == 0xEF
         let rgba = transcode_level_fmt(data, 0, FMT_RGBA32)?
         assert rgba.len() == 256 * 256 * 4
-        assert rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0
+        assert rgba[0] == 242 && rgba[1] == 243 && rgba[2] == 244 && rgba[3] == 255
+        let bench = std.sys.Fs.read("testdata/bench_base.ktx2")?
+        let format_failed = try { let _ = transcode_level_fmt(bench, 0, FMT_BC7)?; false } catch { std.Malformed { .. } => true }
+        assert format_failed
     }
 }
 
-test "transcode_level_fmt emits BC3 blocks for a real KTX2" {
-    provide { Transcoder, std.sys.SystemFs } {
+test "pure Blood rejects malformed UASTC and zstd inputs" {
+    provide { std.sys.SystemFs } {
         let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
-        let blocks = transcode_level_fmt(data, 0, FMT_BC3)?
+        let header = ktx2info.parse_header(data.view_of())?
+        let levels = ktx2info.parse_levels(data.view_of(), header)?
+        let level = levels[0]
+        let block = data[level.byte_offset..level.byte_offset + 16]
+        let bad: Vec<u8> = Vec.filled(16, 0x45)
+        let out: Vec<u8> = Vec.filled(64, 0)
+        let bad_mode = try { ktx2uastcfull.decode_block(bad.view_of(), mut out.view_of_mut())?; false } catch { std.Malformed { .. } => true }
+        assert bad_mode
+        let short = block[0..15]
+        let short_failed = try { ktx2uastcfull.decode_rgba(short, 4, 4, mut out.view_of_mut())?; false } catch { std.Malformed { .. } => true }
+        assert short_failed
+        let zstd = std.sys.Fs.read("testdata/test_uastc_zstd.ktx2")?
+        let zheader = ktx2info.parse_header(zstd.view_of())?
+        let zlevels = ktx2info.parse_levels(zstd.view_of(), zheader)?
+        let zlevel = zlevels[0]
+        let corrupted = zstd
+        corrupted[zlevel.byte_offset] = 0
+        let zstd_failed = try { let _ = transcode_level_fmt(corrupted.view_of(), 0, FMT_BC3)?; false } catch { std.Malformed { .. } => true }
+        assert zstd_failed
+    }
+}
 
-        assert blocks.len() == 64 * 64 * 16
-        assert blocks[0] != 0 || blocks[1] != 0 || blocks[2] != 0
+test "pure Blood handles sub-4x4 mip blocks" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let header = ktx2info.parse_header(data.view_of())?
+        let levels = ktx2info.parse_levels(data.view_of(), header)?
+        let level = levels[0]
+        let block = data[level.byte_offset..level.byte_offset + 16]
+        let bc3: Vec<u8> = Vec.filled(16, 0)
+        ktx2uastcfull.decode_bc3(block, 2, 2, mut bc3.view_of_mut())?
+        assert bc3.len() == 16
+        let rgba: Vec<u8> = Vec.filled(16, 0)
+        ktx2uastcfull.decode_rgba(block, 2, 2, mut rgba.view_of_mut())?
+        assert rgba.len() == 16
     }
 }

@@ -82,6 +82,20 @@ pub fn parse_header(d: [u8]) -> Header fails { std.Malformed } {
     }
 }
 
+pub fn parse_level(d: [u8], header: Header, level: u32) -> Level fails { std.Malformed } {
+    let level_index = level.to_u64()
+    let need = HEADER_SIZE + header.level_count * LEVEL_SIZE
+    if level_index >= header.level_count || d.len() < need {
+        fail std.Malformed { at: HEADER_SIZE }
+    }
+    let at = HEADER_SIZE + level_index * LEVEL_SIZE
+    Level {
+        byte_offset: u64_at(d, at),
+        byte_length: u64_at(d, at + 8),
+        uncompressed_byte_length: u64_at(d, at + 16),
+    }
+}
+
 pub fn parse_levels(d: [u8], header: Header) -> Vec<Level> fails { std.Malformed } {
     let need = HEADER_SIZE + header.level_count * LEVEL_SIZE
     if d.len() < need {
@@ -398,9 +412,7 @@ pub fn write_ktx2_levels_into(
     for i in 0..level_count {
         let level = levels[i]
         let at = offsets[i]
-        for k in 0..level.len() {
-            out[at + k] = level[k]
-        }
+        let _ = std.slice.copy_bytes(mut out[at..at + level.len()], level)
         let next = if i + 1 < level_count { offsets[i + 1] } else { cursor }
         zero_range(mut out, at + level.len(), next)
     }

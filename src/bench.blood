@@ -14,7 +14,7 @@ priv fn avg_ms(totals: Vec<u64>, runs: u64, stage: u64) -> f64 {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    provide { ktx2tc.Transcoder } {
+
         let args = std.os.args()
         let runs: u64 = if args.len() >= 1 { std.num.parse_u64(args[0]) ?? 10 } else { 10 }
         if runs == 0 {
@@ -165,11 +165,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             std.sys.Stdio.write_out(report)?
             0
         }
-    }
+
 }
 
 test "composites overlays over a real base end to end" {
-    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+    provide { std.sys.SystemFs } {
         let base = std.sys.Fs.read("testdata/test_uastc.ktx2")?
         let over = std.sys.Fs.read("testdata/mip_overlay.ktx2")?
         let bh = ktx2info.parse_header(base)?

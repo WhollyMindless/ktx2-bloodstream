@@ -1,0 +1,720 @@
+namespace ktx2bc
+
+// BC1 selector flag from basisu_transcoder_uastc.h.
+pub const ENCODE_BC1_USE_SELECTORS: u64 = 4
+
+@derive(Copy)
+priv struct Endpoints {
+    xl_r: f32,
+    xl_g: f32,
+    xl_b: f32,
+    xh_r: f32,
+    xh_g: f32,
+    xh_b: f32,
+}
+
+priv const BC4_TRAN: [u64; 8] = [1, 7, 6, 5, 4, 3, 2, 0]
+
+@inline
+priv fn pixel_r(rgba: [u8], i: u64) -> i64 {
+    rgba[i * 4].to_i64()
+}
+
+@inline
+priv fn pixel_g(rgba: [u8], i: u64) -> i64 {
+    rgba[i * 4 + 1].to_i64()
+}
+
+@inline
+priv fn pixel_b(rgba: [u8], i: u64) -> i64 {
+    rgba[i * 4 + 2].to_i64()
+}
+
+@inline
+priv fn pixel_a(rgba: [u8], i: u64) -> i64 {
+    rgba[i * 4 + 3].to_i64()
+}
+
+priv fn put16(mut out: [u8], at: u64, value: u64) {
+    out[at] = (value & 0xFF).to_u8()
+    out[at + 1] = ((value >> 8) & 0xFF).to_u8()
+}
+
+priv fn put48(mut out: [u8], at: u64, value: u64) {
+    for i: u64 in 0..6 {
+        out[at + i] = ((value >> (i * 8)) & 0xFF).to_u8()
+    }
+}
+
+priv fn bc4_index(v: i64, t0: i64, t1: i64, t2: i64, t3: i64, t4: i64, t5: i64, t6: i64) -> u64 {
+    let index: u64 = 0
+    if v >= t0 { index += 1 }
+    if v >= t1 { index += 1 }
+    if v >= t2 { index += 1 }
+    if v >= t3 { index += 1 }
+    if v >= t4 { index += 1 }
+    if v >= t5 { index += 1 }
+    if v >= t6 { index += 1 }
+    index
+}
+
+/// Encode the alpha channel of one 4x4 RGBA block as an 8-byte BC4 block.
+/// `rgba` must contain at least 64 bytes and `out` must have room at `at`.
+pub fn encode_bc4(rgba: [u8], mut out: [u8], at: u64) fails { std.Malformed } {
+    if rgba.len() < 64 || at > out.len() || out.len() - at < 8 {
+        fail std.Malformed { at: 0 }
+    }
+    let alpha: [i64; 16] = [0; 16]
+    let min_v: u64 = 255
+    let max_v: u64 = 0
+    for i: u64 in 0..16 {
+        let v = pixel_a(rgba, i)
+        alpha[i] = v
+        let uv = v.to_u64()
+        if uv < min_v { min_v = uv }
+        if uv > max_v { max_v = uv }
+    }
+    out[at] = max_v.to_u8()
+    out[at + 1] = min_v.to_u8()
+    if max_v == min_v {
+        for i: u64 in 2..8 {
+            out[at + i] = 0
+        }
+        return
+    }
+    let delta = (max_v - min_v).to_i64()
+    let t0 = delta * 13
+    let t1 = delta * 11
+    let t2 = delta * 9
+    let t3 = delta * 7
+    let t4 = delta * 5
+    let t5 = delta * 3
+    let t6 = delta
+    let bias = 4 - min_v.to_i64() * 14
+    let selectors: u64 = 0
+    for i: u64 in 0..16 {
+        let v = alpha[i] * 14 + bias
+        let index = bc4_index(v, t0, t1, t2, t3, t4, t5, t6)
+        selectors |= BC4_TRAN[index] << (i * 3)
+    }
+    put48(mut out, at + 2, selectors)
+}
+
+@inline
+priv fn expand5(v: i64) -> i64 {
+    (v << 3) | (v >> 2)
+}
+
+@inline
+priv fn expand6(v: i64) -> i64 {
+    (v << 2) | (v >> 4)
+}
+
+@inline
+priv fn to5(v: i64) -> i64 {
+    let x = v * 31 + 128
+    (x + (x >> 8)) >> 8
+}
+
+@inline
+priv fn to6(v: i64) -> i64 {
+    let x = v * 63 + 128
+    (x + (x >> 8)) >> 8
+}
+
+@inline
+priv fn pack_color(r: i64, g: i64, b: i64) -> u64 {
+    (b | (g << 5) | (r << 11)).to_u64() & 0xFFFF
+}
+
+priv fn match_endpoint(v: i64, bits: u64) -> (i64, i64) {
+    let index = v.to_u64()
+    if bits == 5 {
+        (ktx2uastc.MATCH5_HI[index].to_i64(), ktx2uastc.MATCH5_LO[index].to_i64())
+    } else {
+        (ktx2uastc.MATCH6_HI[index].to_i64(), ktx2uastc.MATCH6_LO[index].to_i64())
+    }
+}
+
+@inline
+priv fn component(lo: i64, hi: i64, index: u64, bits: u64) -> i64 {
+    let lo_e = if bits == 5 { expand5(lo) } else { expand6(lo) }
+    let hi_e = if bits == 5 { expand5(hi) } else { expand6(hi) }
+    if index == 0 {
+        lo_e
+    } else if index == 3 {
+        hi_e
+    } else if index == 1 {
+        (lo_e * 2 + hi_e) / 3
+    } else {
+        (hi_e * 2 + lo_e) / 3
+    }
+}
+
+@inline
+priv fn component_expanded(lo: i64, hi: i64, index: u64) -> i64 {
+    if index == 0 {
+        lo
+    } else if index == 3 {
+        hi
+    } else if index == 1 {
+        (lo * 2 + hi) / 3
+    } else {
+        (hi * 2 + lo) / 3
+    }
+}
+
+@inline
+priv fn endpoint_dot_expanded(
+        index: u64, lre: i64, hre: i64, lge: i64, hge: i64,
+        lbe: i64, hbe: i64, dr: i64, dg: i64, db: i64) -> i64 {
+    let br = component_expanded(lre, hre, index)
+    let bg = component_expanded(lge, hge, index)
+    let bb = component_expanded(lbe, hbe, index)
+    br * dr + bg * dg + bb * db
+}
+
+// Return 16 internal two-bit selectors packed with pixel zero in bits 0..1.
+priv fn find_sels(rgba: [u8], lr: i64, lg: i64, lb: i64, hr: i64, hg: i64, hb: i64) -> u64 {
+    let lre = expand5(lr)
+    let hre = expand5(hr)
+    let lge = expand6(lg)
+    let hge = expand6(hg)
+    let lbe = expand5(lb)
+    let hbe = expand5(hb)
+    let dr = hre - lre
+    let dg = hge - lge
+    let db = hbe - lbe
+    let d0 = endpoint_dot_expanded(0, lre, hre, lge, hge, lbe, hbe, dr, dg, db)
+    let d1 = endpoint_dot_expanded(1, lre, hre, lge, hge, lbe, hbe, dr, dg, db)
+    let d2 = endpoint_dot_expanded(2, lre, hre, lge, hge, lbe, hbe, dr, dg, db)
+    let d3 = endpoint_dot_expanded(3, lre, hre, lge, hge, lbe, hbe, dr, dg, db)
+    let t0 = d0 + d1
+    let t1 = d1 + d2
+    let t2 = d2 + d3
+    let ar = dr * 2
+    let ag = dg * 2
+    let ab = db * 2
+    let packed: u64 = 0
+    for i: u64 in 0..16 {
+        let at = i * 4
+        let d = rgba[at].to_i64() * ar + rgba[at + 1].to_i64() * ag + rgba[at + 2].to_i64() * ab
+        let index: u64 = 0
+        if d <= t0 { index += 1 }
+        if d < t1 { index += 1 }
+        if d < t2 { index += 1 }
+        // Basis's s_sels is {3, 2, 1, 0}.
+        let sel = 3 - index
+        packed |= sel << (i * 2)
+    }
+    packed
+}
+
+priv fn weight(sel: u64) -> i64 {
+    if sel == 0 { 0x000009 }
+    else if sel == 1 { 0x010204 }
+    else if sel == 2 { 0x040201 }
+    else { 0x090000 }
+}
+
+priv fn fix_channel(xl: f32, xh: f32, rgba: [u8], channel: u64) -> (f32, f32) {
+    if xl < 0.0f32 || xh > 255.0f32 {
+        let lo: i64 = 255
+        let hi: i64 = 0
+        for i: u64 in 0..16 {
+            let v = if channel == 0 { pixel_r(rgba, i) } else if channel == 1 { pixel_g(rgba, i) } else { pixel_b(rgba, i) }
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        if lo == hi {
+            return (lo.to_f32(), hi.to_f32())
+        }
+    }
+    (xl, xh)
+}
+
+priv fn least_squares(rgba: [u8], sels: u64) -> Option<Endpoints> {
+    let uq00_r: i64 = 0
+    let uq00_g: i64 = 0
+    let uq00_b: i64 = 0
+    let ut_r: i64 = 0
+    let ut_g: i64 = 0
+    let ut_b: i64 = 0
+    let weight_accum: i64 = 0
+    for i: u64 in 0..16 {
+        let r = pixel_r(rgba, i)
+        let g = pixel_g(rgba, i)
+        let b = pixel_b(rgba, i)
+        let sel = (sels >> (i * 2)) & 3
+        ut_r += r
+        ut_g += g
+        ut_b += b
+        weight_accum += weight(sel)
+        uq00_r += sel.to_i64() * r
+        uq00_g += sel.to_i64() * g
+        uq00_b += sel.to_i64() * b
+    }
+    let q00_r = uq00_r.to_f32()
+    let q00_g = uq00_g.to_f32()
+    let q00_b = uq00_b.to_f32()
+    let t_r = ut_r.to_f32()
+    let t_g = ut_g.to_f32()
+    let t_b = ut_b.to_f32()
+    let q10_r = t_r * 3.0f32 - q00_r
+    let q10_g = t_g * 3.0f32 - q00_g
+    let q10_b = t_b * 3.0f32 - q00_b
+    let z00 = ((weight_accum >> 16) & 0xFF).to_f32()
+    let z10 = ((weight_accum >> 8) & 0xFF).to_f32()
+    let z11 = (weight_accum & 0xFF).to_f32()
+    let z01 = z10
+    let det = z00 * z11 - z01 * z10
+    if std.f32.abs(det) < 0.00000001f32 {
+        return .None
+    }
+    det = 3.0f32 / det
+    let iz00 = z11 * det
+    let iz01 = -z01 * det
+    let iz10 = -z10 * det
+    let iz11 = z00 * det
+    let xl_r = iz00 * q00_r + iz01 * q10_r
+    let xh_r = iz10 * q00_r + iz11 * q10_r
+    let xl_g = iz00 * q00_g + iz01 * q10_g
+    let xh_g = iz10 * q00_g + iz11 * q10_g
+    let xl_b = iz00 * q00_b + iz01 * q10_b
+    let xh_b = iz10 * q00_b + iz11 * q10_b
+    let fixed_r = fix_channel(xl_r, xh_r, rgba, 0)
+    let fixed_g = fix_channel(xl_g, xh_g, rgba, 1)
+    let fixed_b = fix_channel(xl_b, xh_b, rgba, 2)
+    .Some(Endpoints {
+        xl_r: fixed_r.0,
+        xl_g: fixed_g.0,
+        xl_b: fixed_b.0,
+        xh_r: fixed_r.1,
+        xh_g: fixed_g.1,
+        xh_b: fixed_b.1,
+    })
+}
+
+priv fn quantize5(v: f32) -> i64 {
+    let q = std.f32.to_i64(v * (31.0f32 / 255.0f32) + 0.5f32)
+    if q < 0 { 0 } else if q > 31 { 31 } else { q }
+}
+
+priv fn quantize6(v: f32) -> i64 {
+    let q = std.f32.to_i64(v * (63.0f32 / 255.0f32) + 0.5f32)
+    if q < 0 { 0 } else if q > 63 { 63 } else { q }
+}
+
+priv fn encode_bc1_impl(rgba: [u8], initial_sels: u64, use_selectors: bool, mut out: [u8], at: u64) fails { std.Malformed } {
+    if rgba.len() < 64 || at > out.len() || out.len() - at < 8 {
+        fail std.Malformed { at: 0 }
+    }
+    let avg_r: i64 = -1
+    let avg_g: i64 = 0
+    let avg_b: i64 = 0
+    let lr: i64 = 0
+    let lg: i64 = 0
+    let lb: i64 = 0
+    let hr: i64 = 0
+    let hg: i64 = 0
+    let hb: i64 = 0
+    let sels = initial_sels
+    if !use_selectors {
+        let fr = pixel_r(rgba, 0)
+        let fg = pixel_g(rgba, 0)
+        let fb = pixel_b(rgba, 0)
+        let solid = true
+        for i: u64 in 1..16 {
+            if pixel_r(rgba, i) != fr || pixel_g(rgba, i) != fg || pixel_b(rgba, i) != fb {
+                solid = false
+            }
+        }
+        if solid {
+            ktx2uastc.encode_solid_bc1_rgb(fr.to_u64(), fg.to_u64(), fb.to_u64(), mut out, at)?
+            return
+        }
+        let total_r = fr
+        let total_g = fg
+        let total_b = fb
+        let max_r = fr
+        let max_g = fg
+        let max_b = fb
+        let min_r = fr
+        let min_g = fg
+        let min_b = fb
+        for i: u64 in 1..16 {
+            let r = pixel_r(rgba, i)
+            let g = pixel_g(rgba, i)
+            let b = pixel_b(rgba, i)
+            if r > max_r { max_r = r }
+            if g > max_g { max_g = g }
+            if b > max_b { max_b = b }
+            if r < min_r { min_r = r }
+            if g < min_g { min_g = g }
+            if b < min_b { min_b = b }
+            total_r += r
+            total_g += g
+            total_b += b
+        }
+        avg_r = (total_r + 8) >> 4
+        avg_g = (total_g + 8) >> 4
+        avg_b = (total_b + 8) >> 4
+        let icov0: i64 = 0
+        let icov1: i64 = 0
+        let icov2: i64 = 0
+        let icov3: i64 = 0
+        let icov4: i64 = 0
+        let icov5: i64 = 0
+        for i: u64 in 0..16 {
+            let r = pixel_r(rgba, i) - avg_r
+            let g = pixel_g(rgba, i) - avg_g
+            let b = pixel_b(rgba, i) - avg_b
+            icov0 += r * r
+            icov1 += r * g
+            icov2 += r * b
+            icov3 += g * g
+            icov4 += g * b
+            icov5 += b * b
+        }
+        let cov0 = icov0.to_f32() * (1.0f32 / 255.0f32)
+        let cov1 = icov1.to_f32() * (1.0f32 / 255.0f32)
+        let cov2 = icov2.to_f32() * (1.0f32 / 255.0f32)
+        let cov3 = icov3.to_f32() * (1.0f32 / 255.0f32)
+        let cov4 = icov4.to_f32() * (1.0f32 / 255.0f32)
+        let cov5 = icov5.to_f32() * (1.0f32 / 255.0f32)
+        let xr = (max_r - min_r).to_f32()
+        let xg = (max_g - min_g).to_f32()
+        let xb = (max_b - min_b).to_f32()
+        for power_iter: u64 in 0..4 {
+            let r = xr * cov0 + xg * cov1 + xb * cov2
+            let g = xr * cov1 + xg * cov3 + xb * cov4
+            let b = xr * cov2 + xg * cov4 + xb * cov5
+            xr = r
+            xg = g
+            xb = b
+        }
+        let k = std.f32.maximum(std.f32.maximum(std.f32.abs(xr), std.f32.abs(xg)), std.f32.abs(xb))
+        let saxis_r: i64 = 306
+        let saxis_g: i64 = 601
+        let saxis_b: i64 = 117
+        if k >= 2.0f32 {
+            let m = 1024.0f32 / k
+            saxis_r = std.f32.to_i64(xr * m)
+            saxis_g = std.f32.to_i64(xg * m)
+            saxis_b = std.f32.to_i64(xb * m)
+        }
+        let low_dot = std.i64.MAX
+        let high_dot = std.i64.MIN
+        let low_c: u64 = 0
+        let high_c: u64 = 0
+        for i: u64 in 0..16 {
+            let dot = pixel_r(rgba, i) * saxis_r + pixel_g(rgba, i) * saxis_g + pixel_b(rgba, i) * saxis_b
+            if dot < low_dot {
+                low_dot = dot
+                low_c = i
+            }
+            if dot > high_dot {
+                high_dot = dot
+                high_c = i
+            }
+        }
+        lr = to5(pixel_r(rgba, low_c))
+        lg = to6(pixel_g(rgba, low_c))
+        lb = to5(pixel_b(rgba, low_c))
+        hr = to5(pixel_r(rgba, high_c))
+        hg = to6(pixel_g(rgba, high_c))
+        hb = to5(pixel_b(rgba, high_c))
+        sels = find_sels(rgba, lr, lg, lb, hr, hg, hb)
+    }
+    // Only flags 0 and cEncodeBC1UseSelectors are accepted by the public API,
+    // so Basis performs exactly one least-squares pass in either case.
+    let endpoints = least_squares(rgba, sels)
+    if endpoints is .Some(e) {
+        lr = quantize5(e.xl_r)
+        lg = quantize6(e.xl_g)
+        lb = quantize5(e.xl_b)
+        hr = quantize5(e.xh_r)
+        hg = quantize6(e.xh_g)
+        hb = quantize5(e.xh_b)
+    } else {
+        if avg_r < 0 {
+            let total_r: i64 = 0
+            let total_g: i64 = 0
+            let total_b: i64 = 0
+            for i: u64 in 0..16 {
+                total_r += pixel_r(rgba, i)
+                total_g += pixel_g(rgba, i)
+                total_b += pixel_b(rgba, i)
+            }
+            avg_r = (total_r + 8) >> 4
+            avg_g = (total_g + 8) >> 4
+            avg_b = (total_b + 8) >> 4
+        }
+        let match_r = match_endpoint(avg_r, 5)
+        let match_g = match_endpoint(avg_g, 6)
+        let match_b = match_endpoint(avg_b, 5)
+        lr = match_r.0
+        lg = match_g.0
+        lb = match_b.0
+        hr = match_r.1
+        hg = match_g.1
+        hb = match_b.1
+    }
+    sels = find_sels(rgba, lr, lg, lb, hr, hg, hb)
+    let lc16 = pack_color(lr, lg, lb)
+    let hc16 = pack_color(hr, hg, hb)
+    if lc16 == hc16 {
+        let mask: u64 = 0
+        if hc16 > 0 {
+            hc16 -= 1
+        } else {
+            lc16 = 1
+            hc16 = 0
+            mask = 0x55
+        }
+        put16(mut out, at, lc16)
+        put16(mut out, at + 2, hc16)
+        for i: u64 in 4..8 {
+            out[at + i] = mask.to_u8()
+        }
+        return
+    }
+    let invert_mask: u64 = 0
+    if lc16 < hc16 {
+        let t = lc16
+        lc16 = hc16
+        hc16 = t
+        invert_mask = 0x55
+    }
+    put16(mut out, at, lc16)
+    put16(mut out, at + 2, hc16)
+    let packed_sels: u64 = 0
+    for i: u64 in 0..16 {
+        let sel = (sels >> (i * 2)) & 3
+        let mapped = if sel == 0 { 0 } else if sel == 1 { 2 } else if sel == 2 { 3 } else { 1 }
+        packed_sels |= mapped << (i * 2)
+    }
+    for i: u64 in 0..4 {
+        out[at + 4 + i] = (((packed_sels >> (i * 8)) & 0xFF).to_u8()) ^ invert_mask.to_u8()
+    }
+}
+
+/// Encode one RGBA block as BC1. `flags` must be 0 or ENCODE_BC1_USE_SELECTORS.
+/// With the selector flag, `selector_word` is Basis's packed 32-bit output
+/// selector word (pixel zero in bits 0..1); it is transformed exactly as in
+/// encode_bc1. With flags 0, pass 0 for `selector_word`.
+pub fn encode_bc1(rgba: [u8], mut out: [u8], at: u64, flags: u64, selector_word: u64) fails { std.Malformed } {
+    if flags != 0 && flags != ENCODE_BC1_USE_SELECTORS {
+        fail std.Malformed { at: flags }
+    }
+    if flags == ENCODE_BC1_USE_SELECTORS {
+        let sels: u64 = 0
+        for i: u64 in 0..16 {
+            let raw = (selector_word >> (i * 2)) & 3
+            // Basis's s_sel_tran is {0, 3, 1, 2}.
+            let sel = if raw == 0 { 0 } else if raw == 1 { 3 } else if raw == 2 { 1 } else { 2 }
+            sels |= sel << (i * 2)
+        }
+        encode_bc1_impl(rgba, sels, true, mut out, at)?
+    } else {
+        encode_bc1_impl(rgba, 0, false, mut out, at)?
+    }
+}
+
+/// Encode with 16 precomputed internal selectors. Each byte is 0, 1, 2, or 3;
+/// pixel zero is `selectors[0]`. This is the internal-selector counterpart of
+/// the flagged Basis entry point, without its packed-word transformation.
+priv fn encode_bc1_with_selectors(rgba: [u8], selectors: [u8], mut out: [u8], at: u64) fails { std.Malformed } {
+    if selectors.len() != 16 {
+        fail std.Malformed { at: 0 }
+    }
+    let packed: u64 = 0
+    for i: u64 in 0..16 {
+        let sel = selectors[i].to_u64()
+        if sel > 3 {
+            fail std.Malformed { at: i }
+        }
+        packed |= sel << (i * 2)
+    }
+    encode_bc1_impl(rgba, packed, true, mut out, at)?
+}
+
+test "BC4 constant alpha and RGBA input validation" {
+    let rgba: Vec<u8> = Vec.filled(64, 7)
+    let out: Vec<u8> = Vec.filled(8, 0)
+    encode_bc4(rgba.view_of(), mut out.view_of_mut(), 0)?
+    assert out[0] == 7 && out[1] == 7
+    for i: u64 in 2..8 {
+        assert out[i] == 0
+    }
+    let failed = try { let _ = encode_bc4([0u8; 63], mut out.view_of_mut(), 0)?; false } catch { std.Malformed { .. } => true }
+    assert failed
+}
+
+test "BC1 solid RGB matches the existing solid encoder" {
+    let rgba: Vec<u8> = Vec.filled(64, 128)
+    let actual: Vec<u8> = Vec.filled(8, 0)
+    let expected: Vec<u8> = Vec.filled(8, 0)
+    encode_bc1(rgba.view_of(), mut actual.view_of_mut(), 0, 0, 0)?
+    ktx2uastc.encode_solid_bc1_rgb(128, 128, 128, mut expected.view_of_mut(), 0)?
+    for i: u64 in 0..8 {
+        assert actual[i] == expected[i]
+    }
+}
+
+test "BC1 accepts internal selectors" {
+    let rgba: Vec<u8> = Vec.filled(64, 0)
+    for i: u64 in 0..16 {
+        rgba[i * 4] = (i * 17).to_u8()
+        rgba[i * 4 + 1] = (255 - i * 11).to_u8()
+        rgba[i * 4 + 2] = (i * 7).to_u8()
+        rgba[i * 4 + 3] = 255
+    }
+    let selectors: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+    let out: Vec<u8> = Vec.filled(8, 0)
+    encode_bc1_with_selectors(rgba.view_of(), selectors, mut out.view_of_mut(), 0)?
+    let expected: [u8; 8] = [0xE8, 0x9C, 0xE5, 0x65, 0x55, 0xD5, 0x02, 0x00]
+    for i: u64 in 0..8 {
+        assert out[i] == expected[i]
+    }
+    let singular_selectors: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    let singular: Vec<u8> = Vec.filled(8, 0)
+    encode_bc1_with_selectors(rgba.view_of(), singular_selectors, mut singular.view_of_mut(), 0)?
+    let expected_singular: [u8; 8] = [0x06, 0x8E, 0x07, 0x7D, 0xA0, 0xFA, 0x5F, 0x55]
+    for i: u64 in 0..8 {
+        assert singular[i] == expected_singular[i]
+    }
+}
+
+test "BC4 and BC1 match Basis gradient vectors" {
+    let rgba: Vec<u8> = Vec.filled(64, 0)
+    for i: u64 in 0..16 {
+        rgba[i * 4] = (i * 17).to_u8()
+        rgba[i * 4 + 1] = (255 - i * 11).to_u8()
+        rgba[i * 4 + 2] = (i * 7).to_u8()
+        rgba[i * 4 + 3] = (i * 13).to_u8()
+    }
+    let bc4: Vec<u8> = Vec.filled(8, 0)
+    encode_bc4(rgba.view_of(), mut bc4.view_of_mut(), 0)?
+    let expected_bc4: [u8; 8] = [0xC3, 0x00, 0xC9, 0x6F, 0xB7, 0xE4, 0x26, 0x01]
+    for i: u64 in 0..8 {
+        assert bc4[i] == expected_bc4[i]
+    }
+    let bc1: Vec<u8> = Vec.filled(8, 0)
+    encode_bc1(rgba.view_of(), mut bc1.view_of_mut(), 0, 0, 0)?
+    let expected_bc1: [u8; 8] = [0x2C, 0xEB, 0xA1, 0x17, 0x55, 0xFF, 0xAA, 0x00]
+    for i: u64 in 0..8 {
+        assert bc1[i] == expected_bc1[i]
+    }
+}
+
+test "BC1 matches Basis with packed input selectors" {
+    let rgba: Vec<u8> = Vec.filled(64, 0)
+    for i: u64 in 0..16 {
+        rgba[i * 4] = (i * 17).to_u8()
+        rgba[i * 4 + 1] = (255 - i * 11).to_u8()
+        rgba[i * 4 + 2] = (i * 7).to_u8()
+        rgba[i * 4 + 3] = (i * 13).to_u8()
+    }
+    let out: Vec<u8> = Vec.filled(8, 0)
+    encode_bc1(rgba.view_of(), mut out.view_of_mut(), 0, ENCODE_BC1_USE_SELECTORS, 0xE4E4E4E4)?
+    let expected: [u8; 8] = [0x27, 0x8D, 0x86, 0x75, 0x55, 0x55, 0x00, 0x00]
+    for i: u64 in 0..8 {
+        assert out[i] == expected[i]
+    }
+    let singular: Vec<u8> = Vec.filled(8, 0)
+    encode_bc1(rgba.view_of(), mut singular.view_of_mut(), 0, ENCODE_BC1_USE_SELECTORS, 0)?
+    let expected_singular: [u8; 8] = [0x06, 0x8E, 0x07, 0x7D, 0xA0, 0xFA, 0x5F, 0x55]
+    for i: u64 in 0..8 {
+        assert singular[i] == expected_singular[i]
+    }
+}
+
+test "BC4 and BC1 match Basis nonlinear vectors" {
+    let rgba: Vec<u8> = Vec.filled(64, 0)
+    for i: u64 in 0..16 {
+        rgba[i * 4] = (i * 13 + 3).to_u8()
+        rgba[i * 4 + 1] = (i * i * 3).to_u8()
+        rgba[i * 4 + 2] = (255 - i * 9).to_u8()
+        rgba[i * 4 + 3] = (i * 19).to_u8()
+    }
+    let bc4: Vec<u8> = Vec.filled(8, 0)
+    encode_bc4(rgba.view_of(), mut bc4.view_of_mut(), 0)?
+    let expected_bc4: [u8; 8] = [0xF7, 0x00, 0xF9, 0xED, 0x96, 0xDC, 0x24, 0xE4]
+    for i: u64 in 0..8 {
+        assert bc4[i] == expected_bc4[i]
+    }
+    let bc1: Vec<u8> = Vec.filled(8, 0)
+    encode_bc1(rgba.view_of(), mut bc1.view_of_mut(), 0, 0, 0)?
+    let expected_bc1: [u8; 8] = [0x90, 0xB6, 0x3D, 0x20, 0x55, 0xBF, 0xB2, 0x20]
+    for i: u64 in 0..8 {
+        assert bc1[i] == expected_bc1[i]
+    }
+    let with_sels: Vec<u8> = Vec.filled(8, 0)
+    encode_bc1(rgba.view_of(), mut with_sels.view_of_mut(), 0, ENCODE_BC1_USE_SELECTORS, 0x1B1B1B1B)?
+    let expected_sels: [u8; 8] = [0x36, 0x6C, 0x77, 0x5A, 0x55, 0x35, 0x90, 0x20]
+    for i: u64 in 0..8 {
+        assert with_sels[i] == expected_sels[i]
+    }
+    let singular: Vec<u8> = Vec.filled(8, 0)
+    encode_bc1(rgba.view_of(), mut singular.view_of_mut(), 0, ENCODE_BC1_USE_SELECTORS, 0)?
+    let expected_singular: [u8; 8] = [0x98, 0x6B, 0xD4, 0x5A, 0x55, 0x2D, 0x90, 0x10]
+    for i: u64 in 0..8 {
+        assert singular[i] == expected_singular[i]
+    }
+}
+
+test "BC1 matches Basis on deterministic varied blocks" {
+    let expected: [u8; 64] = [
+        0xED, 0xF6, 0xF5, 0x10, 0xF5, 0xAF, 0xBF, 0x02,
+        0xCE, 0x72, 0x52, 0x6D, 0xE0, 0x15, 0xC0, 0x15,
+        0x9F, 0xDA, 0x44, 0x24, 0xAB, 0xEF, 0xBF, 0x42,
+        0x4F, 0x9C, 0x8B, 0x6B, 0x36, 0xD4, 0x00, 0x15,
+        0xD9, 0xD2, 0x83, 0x25, 0xAF, 0x0B, 0x96, 0x42,
+        0x0F, 0xFB, 0x2E, 0x7C, 0x4B, 0x2D, 0xB5, 0x55,
+        0xA9, 0xD0, 0x5B, 0x46, 0x5A, 0xF0, 0xC9, 0xEF,
+        0x0A, 0xFD, 0xF0, 0x5B, 0xB6, 0xD6, 0xD4, 0xD6,
+    ]
+    for case: u64 in 0..8 {
+        let rgba: Vec<u8> = Vec.filled(64, 0)
+        for i: u64 in 0..16 {
+            rgba[i * 4] = ((case * 29 + i * 17 + case * i * 7) % 256).to_u8()
+            rgba[i * 4 + 1] = ((case * 11 + i * 31 + case * i * 3 + 17) % 256).to_u8()
+            rgba[i * 4 + 2] = ((case * 47 + i * 13 + case * i * 5 + 91) % 256).to_u8()
+            rgba[i * 4 + 3] = ((case * 19 + i * 23 + case * i * 11) % 256).to_u8()
+        }
+        let flags: u64 = if case % 2 == 0 { 0 } else { ENCODE_BC1_USE_SELECTORS }
+        let selector_word = case * 0x01010101 + 0x1B1B1B1B
+        let out: Vec<u8> = Vec.filled(8, 0)
+        encode_bc1(rgba.view_of(), mut out.view_of_mut(), 0, flags, selector_word)?
+        for j: u64 in 0..8 {
+            assert out[j] == expected[case * 8 + j]
+        }
+    }
+}
+
+test "BC1 grayscale and constant-color BC4 match Basis" {
+    let gray: Vec<u8> = Vec.filled(64, 0)
+    for i: u64 in 0..16 {
+        gray[i * 4] = (i * 16).to_u8()
+        gray[i * 4 + 1] = (i * 16).to_u8()
+        gray[i * 4 + 2] = (i * 16).to_u8()
+        gray[i * 4 + 3] = (i * 16).to_u8()
+    }
+    let bc1: Vec<u8> = Vec.filled(8, 0)
+    encode_bc1(gray.view_of(), mut bc1.view_of_mut(), 0, 0, 0)?
+    let expected_bc1: [u8; 8] = [0x1C, 0xE7, 0x62, 0x10, 0x55, 0xFF, 0xAA, 0x02]
+    for i: u64 in 0..8 {
+        assert bc1[i] == expected_bc1[i]
+    }
+    let constant: Vec<u8> = Vec.filled(64, 128)
+    for i: u64 in 0..16 {
+        constant[i * 4 + 3] = (i * 16).to_u8()
+    }
+    let bc4: Vec<u8> = Vec.filled(8, 0)
+    encode_bc4(constant.view_of(), mut bc4.view_of_mut(), 0)?
+    let expected_bc4: [u8; 8] = [0xF0, 0x00, 0xC9, 0x6F, 0xB7, 0xE4, 0x26, 0x01]
+    for i: u64 in 0..8 {
+        assert bc4[i] == expected_bc4[i]
+    }
+}

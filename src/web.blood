@@ -1,19 +1,18 @@
 namespace ktx2web
 
 pub fn main() -> u8 {
-    provide { ktx2tc.Transcoder } {
+
         let base_e: Vec<u8> = Vec.new()
         let ov_e: Vec<u8> = Vec.new()
         let noff: Vec<u64> = Vec.new()
         let out_e: Vec<u8> = Vec.new()
-        let _ = composite(base_e.view_of(), ov_e.view_of(), 0, noff.view_of(), mut out_e.view_of_mut())
+        let _ = try { composite_inner(base_e.view_of(), ov_e.view_of(), 0, noff.view_of(), mut out_e.view_of_mut())? } catch { std.Malformed { .. } => 0 }
         0
-    }
+
 }
 
 @export("ktx2web_composite")
-pub fn composite(base: [u8], overlays: [u8], n: u32, table: [u64], mut out: [u8]) -> u32
-        needs { ktx2tc.Transcoder } {
+pub fn composite(base: [u8], overlays: [u8], n: u32, table: [u64], mut out: [u8]) -> u32 {
     try {
         composite_inner(base, overlays, n, table, mut out)?
     } catch {
@@ -23,8 +22,7 @@ pub fn composite(base: [u8], overlays: [u8], n: u32, table: [u64], mut out: [u8]
 
 @export("ktx2web_composite_keyed")
 pub fn composite_keyed(base: [u8], overlays: [u8], n: u32, table: [u64], mut out: [u8],
-        key: u32, tolerance: u32) -> u32
-        needs { ktx2tc.Transcoder } {
+        key: u32, tolerance: u32) -> u32 {
     try {
         composite_keyed_inner(base, overlays, n, table, mut out, key.to_u64(), tolerance.to_u64())?
     } catch {
@@ -33,7 +31,7 @@ pub fn composite_keyed(base: [u8], overlays: [u8], n: u32, table: [u64], mut out
 }
 
 priv fn composite_inner(base: [u8], overlays: [u8], n: u32, table: [u64], mut out: [u8]) -> u32
-        needs { ktx2tc.Transcoder } fails { std.Malformed } {
+        fails { std.Malformed } {
     let bh = ktx2info.parse_header(base)?
     let n_u64 = n.to_u64()
     if table.len() < n_u64 * 2 || bh.level_count == 0 {
@@ -91,12 +89,13 @@ priv fn composite_inner(base: [u8], overlays: [u8], n: u32, table: [u64], mut ou
 
 priv fn composite_keyed_inner(base: [u8], overlays: [u8], n: u32, table: [u64], mut out: [u8],
         key: u64, tolerance: u64) -> u32
-        needs { ktx2tc.Transcoder } fails { std.Malformed } {
+        fails { std.Malformed } {
     let bh = ktx2info.parse_header(base)?
     let n_u64 = n.to_u64()
     if table.len() < n_u64 * 2 || bh.level_count == 0 {
         fail std.Malformed { at: 0 }
     }
+    let headers: Vec<ktx2info.Header> = Vec.with_capacity(n_u64)
     loop (i: u64 = 0) {
         if i >= n_u64 {
             break
@@ -112,12 +111,13 @@ priv fn composite_keyed_inner(base: [u8], overlays: [u8], n: u32, table: [u64], 
                || oh.level_count != bh.level_count {
                 fail std.Malformed { at: 0 }
             }
+            headers.push(oh)
             continue(i + 1)
         }
     }
     let levels: Vec<Vec<u8>> = Vec.with_capacity(bh.level_count)
     for level in 0..bh.level_count {
-        let cur = ktx2tc.transcode_level_fmt(base, level.to_u32(), ktx2tc.FMT_BC3)?
+        let cur = ktx2tc.transcode_level_fmt_with_header(base, bh, level.to_u32(), ktx2tc.FMT_BC3)?
         let w0 = bh.pixel_width >> level
         let h0 = bh.pixel_height >> level
         let w = if w0 == 0 { 1 } else { w0 }
@@ -129,10 +129,18 @@ priv fn composite_keyed_inner(base: [u8], overlays: [u8], n: u32, table: [u64], 
                 let off = table[i * 2]
                 let len = table[i * 2 + 1]
                 let ov = overlays[off..off + len]
-                let ob = ktx2tc.transcode_level_fmt(ov, level.to_u32(), ktx2tc.FMT_BC3)?
-                let rgba = ktx2tc.transcode_level_fmt(ov, level.to_u32(), ktx2tc.FMT_RGBA32)?
-                ktx2copy.block_copy_bc3_in_place_keyed(
-                    mut cur, ob.view_of(), rgba.view_of(), w, h, key, tolerance)?
+                let oh = headers[i]
+                let encoded = ktx2tc.level_bytes(ov, oh, level.to_u32())?
+                if oh.supercompression_scheme == 2 {
+                    let level_info = ktx2info.parse_level(ov, oh, level.to_u32())?
+                    let decoded = ktx2tc.decompress_zstd(
+                        encoded, level_info.uncompressed_byte_length)?
+                    ktx2copy.block_copy_bc3_in_place_keyed_uastc(
+                        mut cur, decoded.view_of(), w, h, key, tolerance)?
+                } else {
+                    ktx2copy.block_copy_bc3_in_place_keyed_uastc(
+                        mut cur, encoded, w, h, key, tolerance)?
+                }
                 continue(i + 1)
             }
         }
@@ -162,7 +170,7 @@ priv fn packed_pair(first: [u8], second: [u8]) -> (Vec<u8>, Vec<u64>) {
 }
 
 test "web composite matches sequential multi-overlay composition at every mip" {
-    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+    provide { std.sys.SystemFs } {
         let base = std.sys.Fs.read("testdata/test_uastc.ktx2")?
         let lower = std.sys.Fs.read("testdata/mip_overlay.ktx2")?
         let upper = std.sys.Fs.read("testdata/test_uastc.ktx2")?
@@ -189,7 +197,7 @@ test "web composite matches sequential multi-overlay composition at every mip" {
 }
 
 test "web keyed composite matches sequential multi-overlay composition at every mip" {
-    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+    provide { std.sys.SystemFs } {
         let base = std.sys.Fs.read("testdata/test_uastc.ktx2")?
         let lower = std.sys.Fs.read("testdata/mip_overlay.ktx2")?
         let upper = std.sys.Fs.read("testdata/test_uastc.ktx2")?
@@ -227,7 +235,7 @@ test "web keyed composite matches sequential multi-overlay composition at every 
 }
 
 test "web composite rejects malformed tables and short output buffers" {
-    provide { ktx2tc.Transcoder, std.sys.SystemFs } {
+    provide { std.sys.SystemFs } {
         let base = std.sys.Fs.read("testdata/test_uastc.ktx2")?
         let lower = std.sys.Fs.read("testdata/mip_overlay.ktx2")?
         let (overlays, table) = packed_pair(lower.view_of(), lower.view_of())
