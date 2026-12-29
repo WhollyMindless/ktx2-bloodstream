@@ -20,6 +20,127 @@ pub fn composite(base: [u8], overlays: [u8], n: u32, table: [u64], mut out: [u8]
     }
 }
 
+@export("ktx2web_composite_alpha")
+pub fn composite_alpha(base: [u8], overlays: [u8], n: u32, table: [u64], mut out: [u8]) -> u32 {
+    try {
+        composite_alpha_inner(base, overlays, n, table, mut out)?
+    } catch {
+        std.Malformed { .. } => 0,
+    }
+}
+
+priv fn blend_rgba(base: [u8], overlay: [u8], mut out: [u8]) fails { std.Malformed } {
+    if base.len() != overlay.len() || out.len() < base.len() || base.len() % 4 != 0 {
+        fail std.Malformed { at: 0 }
+    }
+    for i in 0..base.len() / 4 {
+        let at = i * 4
+        let source_alpha = overlay[at + 3].to_u64()
+        let base_alpha = base[at + 3].to_u64()
+        let inverse_alpha = 255 - source_alpha
+        let alpha_numerator = source_alpha * 255 + base_alpha * inverse_alpha
+        if alpha_numerator == 0 {
+            out[at] = 0
+            out[at + 1] = 0
+            out[at + 2] = 0
+            out[at + 3] = 0
+        } else {
+            for channel in 0..3 {
+                let numerator = overlay[at + channel].to_u64() * source_alpha * 255
+                    + base[at + channel].to_u64() * base_alpha * inverse_alpha
+                out[at + channel] = ((numerator + alpha_numerator / 2) / alpha_numerator).to_u8()
+            }
+            out[at + 3] = ((alpha_numerator + 127) / 255).to_u8()
+        }
+    }
+}
+
+priv fn encode_rgba_blocks(rgba: [u8], width: u64, height: u64, mut out: [u8]) fails { std.Malformed } {
+    if width == 0 || height == 0 || rgba.len() != width * height * 4 {
+        fail std.Malformed { at: 0 }
+    }
+    let bx = (width + 3) / 4
+    let by = (height + 3) / 4
+    if out.len() < bx * by * 16 {
+        fail std.Malformed { at: 0 }
+    }
+    let block: Vec<u8> = Vec.filled(64, 0)
+    for block_index in 0..bx * by {
+        for p in 0..16 {
+            let x0 = (block_index % bx) * 4 + p % 4
+            let y0 = (block_index / bx) * 4 + p / 4
+            let x = if x0 >= width { width - 1 } else { x0 }
+            let y = if y0 >= height { height - 1 } else { y0 }
+            let source = (y * width + x) * 4
+            for channel in 0..4 {
+                block[p * 4 + channel] = rgba[source + channel]
+            }
+        }
+        let at = block_index * 16
+        ktx2bc.encode_bc4(block.view_of(), mut out, at)?
+        ktx2bc.encode_bc1(block.view_of(), mut out, at + 8, 0, 0)?
+    }
+}
+
+priv fn composite_alpha_inner(base: [u8], overlays: [u8], n: u32, table: [u64], mut out: [u8]) -> u32
+        fails { std.Malformed } {
+    let bh = ktx2info.parse_header(base)?
+    let n_u64 = n.to_u64()
+    if n_u64 == 0 || table.len() < n_u64 * 2 || bh.level_count == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    loop (i: u64 = 0) {
+        if i >= n_u64 {
+            break
+        } else {
+            let off = table[i * 2]
+            let len = table[i * 2 + 1]
+            if off > overlays.len() || len > overlays.len() - off {
+                fail std.Malformed { at: 0 }
+            }
+            let overlay = overlays[off..off + len]
+            let oh = ktx2info.parse_header(overlay)?
+            if oh.pixel_width != bh.pixel_width || oh.pixel_height != bh.pixel_height
+               || oh.level_count != bh.level_count {
+                fail std.Malformed { at: 0 }
+            }
+            continue(i + 1)
+        }
+    }
+    let levels: Vec<Vec<u8>> = Vec.with_capacity(bh.level_count)
+    for level in 0..bh.level_count {
+        let w0 = bh.pixel_width >> level
+        let h0 = bh.pixel_height >> level
+        let width = if w0 == 0 { 1 } else { w0 }
+        let height = if h0 == 0 { 1 } else { h0 }
+        let current = ktx2tc.transcode_level_fmt(base, level.to_u32(), ktx2tc.FMT_RGBA32)?
+        let next: Vec<u8> = Vec.filled(current.len(), 0)
+        loop (i: u64 = 0) {
+            if i >= n_u64 {
+                break
+            } else {
+                let off = table[i * 2]
+                let len = table[i * 2 + 1]
+                let overlay = overlays[off..off + len]
+                let overlay_rgba = ktx2tc.transcode_level_fmt(overlay, level.to_u32(), ktx2tc.FMT_RGBA32)?
+                if current.len() != width * height * 4 || overlay_rgba.len() != width * height * 4 {
+                    fail std.Malformed { at: 0 }
+                }
+                blend_rgba(current.view_of(), overlay_rgba.view_of(), mut next.view_of_mut())?
+                std.mem.swap(mut current, mut next)
+                continue(i + 1)
+            }
+        }
+        let blocks = ((width + 3) / 4) * ((height + 3) / 4)
+        let cur: Vec<u8> = Vec.filled(blocks * 16, 0)
+        encode_rgba_blocks(current.view_of(), width, height, mut cur.view_of_mut())?
+        levels.push(cur)
+    }
+    let written = ktx2info.write_ktx2_levels_into(
+        ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels, mut out)?
+    written.to_u32()
+}
+
 @export("ktx2web_composite_keyed")
 pub fn composite_keyed(base: [u8], overlays: [u8], n: u32, table: [u64], mut out: [u8],
         key: u32, tolerance: u32) -> u32 {
@@ -250,4 +371,13 @@ test "web composite rejects malformed tables and short output buffers" {
             base.view_of(), overlays.view_of(), 2, table.view_of(), mut short.view_of_mut())
         assert small == 0
     }
+}
+
+test "alpha blend performs source-over and clears fully transparent pixels" {
+    let base: Vec<u8> = [100, 150, 200, 255, 10, 20, 30, 0]
+    let overlay: Vec<u8> = [200, 100, 50, 128, 200, 100, 50, 0]
+    let out: Vec<u8> = Vec.filled(8, 0)
+    blend_rgba(base.view_of(), overlay.view_of(), mut out.view_of_mut())?
+    assert out[0] == 150 && out[1] == 125 && out[2] == 125 && out[3] == 255
+    assert out[4] == 0 && out[5] == 0 && out[6] == 0 && out[7] == 0
 }

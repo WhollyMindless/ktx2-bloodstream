@@ -3,7 +3,7 @@ Package {
     src: "src"
     entry: "ktx2copy.main"
     ffi: Ffi {
-        symbols: ["ktx2web_composite", "ktx2web_composite_keyed"]
+        symbols: ["ktx2web_composite", "ktx2web_composite_keyed", "ktx2web_composite_alpha"]
         common: Link { libs: ["c++"], lib_dirs: ["lib"] }
     }
     test_deps: [Dep { name: "verify", source: .Blood }]

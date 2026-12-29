@@ -49,18 +49,23 @@ export async function createCompositor(
     },
   };
 
-  const response = await fetch(url);
+  const response = await fetch(url, { cache: 'no-store' });
   if (!response.ok) throw new Error(`WASM fetch failed: HTTP ${response.status}`);
   const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), imports);
   const wasm = instance.exports;
   memory = wasm.memory;
   wasm.__wasm_call_ctors();
 
-  return async function composite(base, overlays) {
+  return async function composite(base, overlays, alpha = false) {
     if (overlays.length === 0) throw new Error('At least one overlay is required');
 
     const total = overlays.reduce((sum, bytes) => sum + bytes.length, 0);
     const outputSize = outputCapacity(base);
+    const targetBytes = 256 * 1024 * 1024;
+    if (memory.buffer.byteLength < targetBytes) {
+      const pages = Math.ceil((targetBytes - memory.buffer.byteLength) / PAGE_SIZE);
+      if (memory.grow(pages) < 0) throw new Error('Could not grow WASM memory');
+    }
     const allocations = [];
     const alloc = (size) => {
       const pointer = wasm.blood_alloc(size, 16) >>> 0;
@@ -87,7 +92,8 @@ export async function createCompositor(
         offset += bytes.length;
       }
 
-      const written = wasm.ktx2web_composite(
+      const compositeName = alpha ? 'ktx2web_composite_alpha' : 'ktx2web_composite';
+      const written = wasm[compositeName](
         basePointer, base.length,
         overlaysPointer, total, overlays.length,
         tablePointer, overlays.length * 2,

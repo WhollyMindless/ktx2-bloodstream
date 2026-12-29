@@ -1,0 +1,210 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Dining Table — original vs WASM composite</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #202020; color: white; font: 14px sans-serif; }
+    #status { position: fixed; z-index: 2; padding: 10px 12px; white-space: pre-wrap; }
+    #views { display: flex; gap: 8px; height: 100vh; padding-top: 58px; box-sizing: border-box; }
+    .view { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .label { padding: 5px 8px; background: #181818; }
+    .canvas-host { flex: 1; min-height: 0; }
+    .canvas-host canvas { display: block; }
+  </style>
+  <script type="importmap">
+    {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.183.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.183.0/examples/jsm/"}}
+  </script>
+</head>
+<body>
+  <pre id="status">Loading original and composite…</pre>
+  <div id="views">
+    <section class="view">
+      <div class="label">Original KTX2</div>
+      <div id="original" class="canvas-host"></div>
+    </section>
+    <section class="view">
+      <div class="label">WASM composite (10 overlays)</div>
+      <div id="composite" class="canvas-host"></div>
+    </section>
+  </div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { createCompositor } from './ktx2web.js';
+
+    const status = document.getElementById('status');
+    const transcoderPath = 'https://cdn.jsdelivr.net/npm/three@0.183.0/examples/jsm/libs/basis/';
+
+    function makeView(hostId) {
+      const host = document.getElementById(hostId);
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      host.appendChild(renderer.domElement);
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x202020);
+      const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = false;
+
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x404040, 2));
+      const key = new THREE.DirectionalLight(0xffffff, 3);
+      key.position.set(2, 3, 2);
+      scene.add(key);
+
+      const ktx2Loader = new KTX2Loader();
+      ktx2Loader.setTranscoderPath(transcoderPath);
+      ktx2Loader.detectSupport(renderer);
+      const gltfLoader = new GLTFLoader();
+      gltfLoader.setKTX2Loader(ktx2Loader);
+      return { host, renderer, scene, camera, controls, ktx2Loader, gltfLoader };
+    }
+
+    const original = makeView('original');
+    const composite = makeView('composite');
+
+    function resizeView(view) {
+      const width = Math.max(1, view.host.clientWidth);
+      const height = Math.max(1, view.host.clientHeight);
+      view.renderer.setSize(width, height);
+      view.camera.aspect = width / height;
+      view.camera.updateProjectionMatrix();
+    }
+
+    function resizeAll() {
+      resizeView(original);
+      resizeView(composite);
+    }
+
+    addEventListener('resize', resizeAll);
+    resizeAll();
+    requestAnimationFrame(resizeAll);
+
+    async function fetchBytes(path) {
+      const response = await fetch(path, { cache: 'no-store' });
+      if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+      return new Uint8Array(await response.arrayBuffer());
+    }
+
+    async function makeTexture(view, bytes) {
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+      try {
+        const texture = await view.ktx2Loader.loadAsync(url);
+        texture.colorSpace = THREE.SRGBColorSpace;
+        return texture;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    const overlayPaths = [
+      'blood_cloth_1k', 'blood_cloth_02_1k', 'blood_cloth_03_1k', 'blood_cloth_04_1k',
+      'blood_cloth_05_1k', 'blood_cloth_06_1k',
+      'slime_cloth_01_1k', 'slime_cloth_02_1k', 'slime_cloth_03_1k', 'slime_cloth_04_1k',
+    ].map(name => `../testdata/dining_table/ktx2/${name}.ktx2`);
+
+    async function loadOriginalAlbedo(view) {
+      const start = performance.now();
+      const bytes = await fetchBytes('../testdata/dining_table/ktx2/dining_table_diff_1k.ktx2');
+      const texture = await makeTexture(view, bytes);
+      return { texture, latency: performance.now() - start };
+    }
+
+    async function loadCompositeAlbedo(view) {
+      const start = performance.now();
+      const compositeBytes = await createCompositor();
+      const [albedoBytes, ...overlayBytes] = await Promise.all([
+        fetchBytes('../testdata/dining_table/ktx2/dining_table_diff_1k.ktx2'),
+        ...overlayPaths.map(path => fetchBytes(path)),
+      ]);
+      const merged = await compositeBytes(albedoBytes, overlayBytes, true);
+      const texture = await makeTexture(view, merged);
+      return { texture, latency: performance.now() - start };
+    }
+
+    function fitView(view, object) {
+      const box = new THREE.Box3().setFromObject(object);
+      const center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+      const radius = Math.max(size.x, size.y, size.z);
+      view.camera.position.set(center.x + radius * 1.5, center.y + radius, center.z + radius * 1.5);
+      view.controls.target.copy(center);
+      view.camera.lookAt(center);
+      view.controls.update();
+    }
+
+    let syncing = false;
+    function syncCamera(source, target) {
+      if (syncing) return;
+      syncing = true;
+      target.camera.position.copy(source.camera.position);
+      target.camera.quaternion.copy(source.camera.quaternion);
+      target.controls.target.copy(source.controls.target);
+      target.camera.lookAt(target.controls.target);
+      target.controls.update();
+      syncing = false;
+    }
+
+    original.controls.addEventListener('change', () => syncCamera(original, composite));
+    composite.controls.addEventListener('change', () => syncCamera(composite, original));
+
+    function prepareMaterials(root, albedo = null) {
+      root.traverse((object) => {
+        if (!object.isMesh) return;
+        const isCloth = object.name.toLowerCase().includes('cloth');
+        const materials = Array.isArray(object.material) ? object.material : [object.material];
+        const prepared = materials.map((material) => {
+          const next = material.clone();
+          if (isCloth) next.side = THREE.FrontSide;
+          if (albedo) next.map = albedo;
+          next.needsUpdate = true;
+          return next;
+        });
+        object.material = Array.isArray(object.material) ? prepared : prepared[0];
+      });
+    }
+
+    async function loadDemo() {
+      try {
+        const [originalAlbedo, compositeAlbedo, originalGltf, compositeGltf] = await Promise.all([
+          loadOriginalAlbedo(original),
+          loadCompositeAlbedo(composite),
+          original.gltfLoader.loadAsync('../testdata/dining_table/dining_table_wasm.gltf'),
+          composite.gltfLoader.loadAsync('../testdata/dining_table/dining_table_wasm.gltf'),
+        ]);
+
+        prepareMaterials(originalGltf.scene, originalAlbedo.texture);
+        prepareMaterials(compositeGltf.scene, compositeAlbedo.texture);
+
+        original.scene.add(originalGltf.scene);
+        composite.scene.add(compositeGltf.scene);
+        fitView(original, originalGltf.scene);
+        composite.camera.position.copy(original.camera.position);
+        composite.camera.quaternion.copy(original.camera.quaternion);
+        composite.controls.target.copy(original.controls.target);
+        composite.camera.lookAt(composite.controls.target);
+        composite.controls.update();
+        status.textContent = `Original KTX load: ${originalAlbedo.latency.toFixed(1)} ms | Composite load (11 textures): ${compositeAlbedo.latency.toFixed(1)} ms\nOriginal KTX2 (left) vs WASM composite (right) — rotate either view`;
+      } catch (error) {
+        status.textContent = `Could not load the demo: ${error}`;
+        console.error(error);
+      }
+    }
+
+    loadDemo();
+
+    function animate() {
+      requestAnimationFrame(animate);
+      original.controls.update();
+      composite.controls.update();
+      original.renderer.render(original.scene, original.camera);
+      composite.renderer.render(composite.scene, composite.camera);
+    }
+    animate();
+  </script>
+</body>
+</html>

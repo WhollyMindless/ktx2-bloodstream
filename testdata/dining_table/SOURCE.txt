@@ -1,0 +1,9 @@
+Dining Table 1K glTF
+Source: https://polyhaven.com/a/dining_table
+Author: Aron Łyczek
+License: CC0-1.0 Universal — https://creativecommons.org/publicdomain/zero/1.0/legalcode
+Poly Haven license: https://polyhaven.com/license
+
+The glTF references dining_table.bin and three 1K JPEG texture maps in textures/.
+Downloads were verified against the MD5 values returned by https://api.polyhaven.com/files/dining_table.
+The Blood UV analyzer reports 1,048 triangles and zero positive-area UV overlaps.

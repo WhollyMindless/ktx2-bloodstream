@@ -1,0 +1,411 @@
+namespace gltfuv
+
+@derive(Copy)
+pub struct UV {
+    x: f64,
+    y: f64,
+}
+
+@derive(Copy)
+pub struct UV3 {
+    a: UV,
+    b: UV,
+    c: UV,
+}
+
+@derive(Copy)
+pub struct Triangle {
+    uv: UV3,
+    material: u64,
+    mesh: u64,
+}
+
+@derive(Copy)
+pub struct Accessor {
+    buffer_view: u64,
+    byte_offset: u64,
+    count: u64,
+    component_type: u64,
+}
+
+@derive(Copy)
+pub struct BufferView {
+    byte_offset: u64,
+    byte_stride: u64,
+}
+
+@derive(Copy)
+pub struct Bounds {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+@derive(Copy)
+pub struct Overlap {
+    a: u64,
+    b: u64,
+}
+
+pub struct Model {
+    triangles: Vec<Triangle>,
+    material_count: u64,
+}
+
+pub struct OverlapReport {
+    candidates: u64,
+    overlaps: u64,
+    cross_mesh: u64,
+    material_pairs: Vec<u64>,
+    examples: Vec<Overlap>,
+}
+
+priv fn number_field(v: std.json.Value, key: str) -> u64 fails { NotFound } {
+    v.get(key)?.as_u64() ?? 0
+}
+
+priv fn optional_number_field(v: std.json.Value, key: str, fallback: u64) -> u64 fails { NotFound } {
+    if v.get_view(key).is_some() { number_field(v, key)? } else { fallback }
+}
+
+priv fn check_range(data: [u8], at: u64, len: u64) fails { std.Malformed } {
+    if at > data.len() || len > data.len() - at {
+        fail std.Malformed { at: at }
+    }
+}
+
+priv fn read_uvs(bin: [u8], accessors: [Accessor], buffer_views: [BufferView], index: u64) -> Vec<UV> fails { std.Malformed } {
+    if index >= accessors.len() { fail std.Malformed { at: index } }
+    let a = accessors[index]
+    if a.buffer_view >= buffer_views.len() { fail std.Malformed { at: a.buffer_view } }
+    let bv = buffer_views[a.buffer_view]
+    let stride = if bv.byte_stride == 0 { 8 } else { bv.byte_stride }
+    let out: Vec<UV> = Vec.with_capacity(a.count)
+    for i in 0..a.count {
+        let at = bv.byte_offset + a.byte_offset + i * stride
+        check_range(bin, at, 8)?
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bin, at)).to_f64()
+        let y = std.f32.from_bits(std.bytes.load_u32_le(bin, at + 4)).to_f64()
+        out.push(UV { x: x, y: y })
+    }
+    out
+}
+
+priv fn read_indices(bin: [u8], accessors: [Accessor], buffer_views: [BufferView], index: u64) -> Vec<u64> fails { std.Malformed } {
+    if index >= accessors.len() { fail std.Malformed { at: index } }
+    let a = accessors[index]
+    if a.buffer_view >= buffer_views.len() { fail std.Malformed { at: a.buffer_view } }
+    let bv = buffer_views[a.buffer_view]
+    let width = if a.component_type == 5121 { 1 } else if a.component_type == 5123 { 2 } else if a.component_type == 5125 { 4 } else {
+        fail std.Malformed { at: a.component_type }
+    }
+    let stride = if bv.byte_stride == 0 { width } else { bv.byte_stride }
+    let out: Vec<u64> = Vec.with_capacity(a.count)
+    for i in 0..a.count {
+        let at = bv.byte_offset + a.byte_offset + i * stride
+        check_range(bin, at, width)?
+        let value = if a.component_type == 5121 {
+            bin[at].to_u64()
+        } else if a.component_type == 5123 {
+            std.bytes.load_u16_le(bin, at).to_u64()
+        } else {
+            std.bytes.load_u32_le(bin, at).to_u64()
+        }
+        out.push(value)
+    }
+    out
+}
+
+pub fn parse_gltf(json: [u8], bin: [u8]) -> Model fails { std.json.Bad, NotFound, std.Malformed } {
+    let root = std.json.Value.parse_bytes(json)?
+    let accessor_values = root.get("accessors")?
+    let buffer_view_values = root.get("bufferViews")?
+    let accessors: Vec<Accessor> = Vec.with_capacity(accessor_values.len())
+    for i in 0..accessor_values.len() {
+        let v = accessor_values.at(i)?
+        accessors.push(Accessor {
+            buffer_view: number_field(v, "bufferView")?,
+            byte_offset: optional_number_field(v, "byteOffset", 0)?,
+            count: number_field(v, "count")?,
+            component_type: number_field(v, "componentType")?,
+        })
+    }
+    let buffer_views: Vec<BufferView> = Vec.with_capacity(buffer_view_values.len())
+    for i in 0..buffer_view_values.len() {
+        let v = buffer_view_values.at(i)?
+        buffer_views.push(BufferView {
+            byte_offset: optional_number_field(v, "byteOffset", 0)?,
+            byte_stride: optional_number_field(v, "byteStride", 0)?,
+        })
+    }
+    let meshes = root.get("meshes")?
+    let triangles: Vec<Triangle> = Vec.new()
+    for mi in 0..meshes.len() {
+        let mesh = meshes.at(mi)?
+        let primitives = mesh.get("primitives")?
+        for pi in 0..primitives.len() {
+            let primitive = primitives.at(pi)?
+            let attributes = primitive.get("attributes")?
+            let uv_index = number_field(attributes, "TEXCOORD_0")?
+            let index_index = number_field(primitive, "indices")?
+            let material = if primitive.get_view("material").is_some() { number_field(primitive, "material")? } else { 0 }
+            let uvs = read_uvs(bin, accessors.view_of(), buffer_views.view_of(), uv_index)?
+            let indices = read_indices(bin, accessors.view_of(), buffer_views.view_of(), index_index)?
+            if indices.len() % 3 != 0 { fail std.Malformed { at: indices.len() } }
+            for k in 0..indices.len() / 3 {
+                let i0 = indices[k * 3]
+                let i1 = indices[k * 3 + 1]
+                let i2 = indices[k * 3 + 2]
+                if i0 >= uvs.len() || i1 >= uvs.len() || i2 >= uvs.len() { fail std.Malformed { at: k } }
+                triangles.push(Triangle {
+                    uv: UV3 { a: uvs[i0], b: uvs[i1], c: uvs[i2] },
+                    material: material,
+                    mesh: mi,
+                })
+            }
+        }
+    }
+    let material_count = if root.get_view("materials").is_some() { root.get("materials")?.len() } else { 1 }
+    Model { triangles: triangles, material_count: material_count }
+}
+
+priv fn bounds(t: UV3) -> Bounds {
+    Bounds {
+        min_x: std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x)),
+        min_y: std.f64.min(t.a.y, std.f64.min(t.b.y, t.c.y)),
+        max_x: std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x)),
+        max_y: std.f64.max(t.a.y, std.f64.max(t.b.y, t.c.y)),
+    }
+}
+
+priv fn bounds_overlap(a: Bounds, b: Bounds) -> bool {
+    a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
+}
+
+priv fn cross(a: UV, b: UV, p: UV) -> f64 {
+    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+}
+
+priv fn separated_on(a: UV3, b: UV3, poly: UV3) -> bool {
+    loop (i: u64 = 0) {
+        if i >= 3 {
+            break false
+        } else {
+            let p = if i == 0 { poly.a } else if i == 1 { poly.b } else { poly.c }
+            let q = if i == 0 { poly.b } else if i == 1 { poly.c } else { poly.a }
+            let axis_x = -(q.y - p.y)
+            let axis_y = q.x - p.x
+            let a0 = axis_x * a.a.x + axis_y * a.a.y
+            let a1 = axis_x * a.b.x + axis_y * a.b.y
+            let a2 = axis_x * a.c.x + axis_y * a.c.y
+            let b0 = axis_x * b.a.x + axis_y * b.a.y
+            let b1 = axis_x * b.b.x + axis_y * b.b.y
+            let b2 = axis_x * b.c.x + axis_y * b.c.y
+            let amin = std.f64.min(a0, std.f64.min(a1, a2))
+            let amax = std.f64.max(a0, std.f64.max(a1, a2))
+            let bmin = std.f64.min(b0, std.f64.min(b1, b2))
+            let bmax = std.f64.max(b0, std.f64.max(b1, b2))
+            if amax <= bmin || bmax <= amin { break true } else { continue(i + 1) }
+        }
+    }
+}
+
+priv fn point_at(t: UV3, i: u64) -> UV {
+    if i == 0 { t.a } else if i == 1 { t.b } else { t.c }
+}
+
+priv fn centroid(t: UV3) -> UV {
+    UV { x: (t.a.x + t.b.x + t.c.x) / 3.0, y: (t.a.y + t.b.y + t.c.y) / 3.0 }
+}
+
+priv fn strictly_inside(p: UV, t: UV3) -> bool {
+    let c0 = cross(t.a, t.b, p)
+    let c1 = cross(t.b, t.c, p)
+    let c2 = cross(t.c, t.a, p)
+    let area = cross(t.a, t.b, t.c)
+    if area > 0.0 { c0 > 0.0 && c1 > 0.0 && c2 > 0.0 } else { c0 < 0.0 && c1 < 0.0 && c2 < 0.0 }
+}
+
+priv fn proper_edge_cross(a: UV, b: UV, c: UV, d: UV) -> bool {
+    let ab_c = cross(a, b, c)
+    let ab_d = cross(a, b, d)
+    let cd_a = cross(c, d, a)
+    let cd_b = cross(c, d, b)
+    ((ab_c > 0.0 && ab_d < 0.0) || (ab_c < 0.0 && ab_d > 0.0)) &&
+        ((cd_a > 0.0 && cd_b < 0.0) || (cd_a < 0.0 && cd_b > 0.0))
+}
+
+priv fn proper_edges_cross(a: UV3, b: UV3) -> bool {
+    loop (i: u64 = 0) {
+        if i >= 3 {
+            break false
+        } else {
+            let a0 = point_at(a, i)
+            let a1 = point_at(a, (i + 1) % 3)
+            let edge_found = loop (j: u64 = 0) {
+                if j >= 3 {
+                    break false
+                } else {
+                    let b0 = point_at(b, j)
+                    let b1 = point_at(b, (j + 1) % 3)
+                    if proper_edge_cross(a0, a1, b0, b1) { break true } else { continue(j + 1) }
+                }
+            }
+            if edge_found { break true } else { continue(i + 1) }
+        }
+    }
+}
+
+priv fn overlaps_positive(a: UV3, b: UV3) -> bool {
+    if separated_on(a, b, a) || separated_on(a, b, b) { false } else {
+        if strictly_inside(a.a, b) || strictly_inside(a.b, b) || strictly_inside(a.c, b) ||
+           strictly_inside(b.a, a) || strictly_inside(b.b, a) || strictly_inside(b.c, a) ||
+           strictly_inside(centroid(a), b) || strictly_inside(centroid(b), a) {
+            true
+        } else {
+            proper_edges_cross(a, b)
+        }
+    }
+}
+
+priv const GRID: u64 = 64
+
+priv fn cell_coordinate(v: f64) -> u64 {
+    let x = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    let raw = (x * GRID.to_f64()).to_u64()
+    std.num.min(raw, GRID - 1)
+}
+
+pub fn analyze_uvs(triangles: [Triangle], material_count: u64) -> OverlapReport {
+    let grid: Vec<Vec<u64>> = Vec.with_capacity(GRID * GRID)
+    for init in 0..GRID * GRID { grid.push(Vec.new()) }
+    let seen: Set<u64> = Set.new()
+    let examples: Vec<Overlap> = Vec.new()
+    let material_pairs: Vec<u64> = Vec.filled(material_count * material_count, 0)
+    let candidates: u64 = 0
+    let overlaps: u64 = 0
+    let cross_mesh: u64 = 0
+    for ti in 0..triangles.len() {
+        let bi = bounds(triangles[ti].uv)
+        let x0 = cell_coordinate(bi.min_x)
+        let x1 = cell_coordinate(bi.max_x)
+        let y0 = cell_coordinate(bi.min_y)
+        let y1 = cell_coordinate(bi.max_y)
+        for gy in y0..(y1 + 1) {
+            for gx in x0..(x1 + 1) {
+                let cell = gy * GRID + gx
+                for ki in 0..grid[cell].len() {
+                    let j = grid[cell][ki]
+                    if j < ti {
+                        let key = j * triangles.len() + ti
+                        if !seen.contains(key) {
+                            let _ = seen.insert(key)
+                            let bj = bounds(triangles[j].uv)
+                            if bounds_overlap(bi, bj) {
+                                candidates += 1
+                                if overlaps_positive(triangles[j].uv, triangles[ti].uv) {
+                                    overlaps += 1
+                                    if triangles[j].mesh != triangles[ti].mesh || triangles[j].material != triangles[ti].material {
+                                        cross_mesh += 1
+                                    }
+                                    let left = triangles[j].material
+                                    let right = triangles[ti].material
+                                    if left < material_count && right < material_count {
+                                        if left == right {
+                                            material_pairs[left * material_count + right] += 1
+                                        } else {
+                                            material_pairs[left * material_count + right] += 1
+                                            material_pairs[right * material_count + left] += 1
+                                        }
+                                    }
+                                    if examples.len() < 12 { examples.push(Overlap { a: j, b: ti }) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for gy in y0..(y1 + 1) {
+            for gx in x0..(x1 + 1) { grid[gy * GRID + gx].push(ti) }
+        }
+    }
+    OverlapReport {
+        candidates: candidates,
+        overlaps: overlaps,
+        cross_mesh: cross_mesh,
+        material_pairs: material_pairs,
+        examples: examples,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, NotFound, std.Malformed } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.write_out("usage: gltfuv <model.gltf> <model.bin> [triangle-limit]\n") ?? ()
+        1
+    } else {
+        let json = std.sys.Fs.read(args[0])?
+        let bin = std.sys.Fs.read(args[1])?
+        let model = parse_gltf(json.view_of(), bin.view_of())?
+        let requested = if args.len() > 2 { std.num.parse_u64(args[2]) ?? model.triangles.len() } else { model.triangles.len() }
+        let limit = std.num.min(requested, model.triangles.len())
+        let subset = model.triangles.slice(0, limit)
+        std.sys.Stdio.write_out("triangles ${subset.len()} materials ${model.material_count}\n")?
+        let report = analyze_uvs(subset.view_of(), model.material_count)
+        std.sys.Stdio.write_out("candidates ${report.candidates} overlaps ${report.overlaps} cross_mesh ${report.cross_mesh}\n")?
+        for i in 0..report.examples.len() {
+            let e = report.examples[i]
+            std.sys.Stdio.write_out("overlap ${e.a} ${e.b}\n")?
+        }
+        for i in 0..model.material_count {
+            for j in 0..model.material_count {
+                std.sys.Stdio.write_out("${report.material_pairs[i * model.material_count + j]} ")?
+            }
+            std.sys.Stdio.write_out("\n")?
+        }
+        0
+    }
+}
+
+priv fn test_triangle(a: UV, b: UV, c: UV) -> Triangle {
+    Triangle { uv: UV3 { a: a, b: b, c: c }, material: 0, mesh: 0 }
+}
+
+test "UV overlap counts area but not shared edges" {
+    let a = test_triangle(
+        UV { x: 0.1, y: 0.1 }, UV { x: 0.9, y: 0.1 }, UV { x: 0.1, y: 0.9 })
+    let inside = test_triangle(
+        UV { x: 0.2, y: 0.2 }, UV { x: 0.4, y: 0.2 }, UV { x: 0.2, y: 0.4 })
+    let touching = test_triangle(
+        UV { x: 0.9, y: 0.1 }, UV { x: 0.9, y: 0.9 }, UV { x: 0.1, y: 0.9 })
+    let triangles: Vec<Triangle> = Vec.new()
+    triangles.push(a)
+    triangles.push(inside)
+    triangles.push(touching)
+    let report = analyze_uvs(triangles.view_of(), 1)
+    assert report.overlaps == 1
+}
+
+test "identical UV triangles overlap" {
+    let a = test_triangle(
+        UV { x: 0.1, y: 0.1 }, UV { x: 0.9, y: 0.1 }, UV { x: 0.1, y: 0.9 })
+    let triangles: Vec<Triangle> = Vec.new()
+    triangles.push(a)
+    triangles.push(a)
+    let report = analyze_uvs(triangles.view_of(), 1)
+    assert report.overlaps == 1
+}
+
+test "dining table glTF has a clean UV layout" {
+    provide { std.sys.SystemFs } {
+        let json = std.sys.Fs.read("testdata/dining_table/dining_table_1k.gltf")?
+        let bin = std.sys.Fs.read("testdata/dining_table/dining_table.bin")?
+        let model = parse_gltf(json.view_of(), bin.view_of())?
+        assert model.triangles.len() == 1048
+        assert model.material_count == 1
+        let report = analyze_uvs(model.triangles.view_of(), model.material_count)
+        assert report.overlaps == 0
+    }
+}
