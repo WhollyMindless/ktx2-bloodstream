@@ -333,20 +333,60 @@ pub fn decode_rgba(blocks: [u8], width: u64, height: u64, mut out: [u8]) fails {
     let pixels: [u8; 64] = [0; 64]
     for block_index in 0..(bx * by) {
         let at = block_index * 16
-        decode_block(blocks[at..at + 16], mut pixels)?
+        let block = blocks[at..at + 16]
         let block_x = (block_index % bx) * 4
         let block_y = (block_index / bx) * 4
-        for y in 0..4 {
-            for x in 0..4 {
-                let px = block_x + x
-                let py = block_y + y
-                if px < width && py < height {
-                    let source = (y * 4 + x) * 4
-                    let target = (py * width + px) * 4
-                    out[target] = pixels[source]
-                    out[target + 1] = pixels[source + 1]
-                    out[target + 2] = pixels[source + 2]
-                    out[target + 3] = pixels[source + 3]
+        if ktx2uastc.is_solid(block) {
+            let lo = std.bytes.load_u64_le(block, 0)
+            let r = (lo >> 5) & 0xFF
+            let g = (lo >> 13) & 0xFF
+            let b = (lo >> 21) & 0xFF
+            let a = (lo >> 29) & 0xFF
+            let rr = r.to_u8()
+            let gg = g.to_u8()
+            let bb = b.to_u8()
+            let aa = a.to_u8()
+            if block_x + 4 <= width && block_y + 4 <= height {
+                let row = std.simd.u8x16.from_array([rr, gg, bb, aa, rr, gg, bb, aa, rr, gg, bb, aa, rr, gg, bb, aa])
+                for y in 0..4 {
+                    std.simd.u8x16.store(row, mut out, (block_y + y) * width * 4 + block_x * 4)
+                }
+            } else {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        let px = block_x + x
+                        let py = block_y + y
+                        if px < width && py < height {
+                            let target = (py * width + px) * 4
+                            out[target] = rr
+                            out[target + 1] = gg
+                            out[target + 2] = bb
+                            out[target + 3] = aa
+                        }
+                    }
+                }
+            }
+        } else {
+            decode_block(block, mut pixels)?
+            if block_x + 4 <= width && block_y + 4 <= height {
+                for y in 0..4 {
+                    let row = std.simd.u8x16.load(pixels, y * 16)
+                    std.simd.u8x16.store(row, mut out, (block_y + y) * width * 4 + block_x * 4)
+                }
+            } else {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        let px = block_x + x
+                        let py = block_y + y
+                        if px < width && py < height {
+                            let source = (y * 4 + x) * 4
+                            let target = (py * width + px) * 4
+                            out[target] = pixels[source]
+                            out[target + 1] = pixels[source + 1]
+                            out[target + 2] = pixels[source + 2]
+                            out[target + 3] = pixels[source + 3]
+                        }
+                    }
                 }
             }
         }

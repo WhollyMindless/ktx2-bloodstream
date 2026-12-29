@@ -37,20 +37,39 @@ priv fn blend_rgba(base: [u8], overlay: [u8], mut out: [u8]) fails { std.Malform
         let at = i * 4
         let source_alpha = overlay[at + 3].to_u64()
         let base_alpha = base[at + 3].to_u64()
-        let inverse_alpha = 255 - source_alpha
-        let alpha_numerator = source_alpha * 255 + base_alpha * inverse_alpha
-        if alpha_numerator == 0 {
-            out[at] = 0
-            out[at + 1] = 0
-            out[at + 2] = 0
-            out[at + 3] = 0
-        } else {
-            for channel in 0..3 {
-                let numerator = overlay[at + channel].to_u64() * source_alpha * 255
-                    + base[at + channel].to_u64() * base_alpha * inverse_alpha
-                out[at + channel] = ((numerator + alpha_numerator / 2) / alpha_numerator).to_u8()
+        if source_alpha == 0 {
+            if base_alpha == 0 {
+                out[at] = 0
+                out[at + 1] = 0
+                out[at + 2] = 0
+                out[at + 3] = 0
+            } else {
+                out[at] = base[at]
+                out[at + 1] = base[at + 1]
+                out[at + 2] = base[at + 2]
+                out[at + 3] = base[at + 3]
             }
-            out[at + 3] = ((alpha_numerator + 127) / 255).to_u8()
+        } else if source_alpha == 255 {
+            out[at] = overlay[at]
+            out[at + 1] = overlay[at + 1]
+            out[at + 2] = overlay[at + 2]
+            out[at + 3] = overlay[at + 3]
+        } else {
+            let inverse_alpha = 255 - source_alpha
+            let alpha_numerator = source_alpha * 255 + base_alpha * inverse_alpha
+            if alpha_numerator == 0 {
+                out[at] = 0
+                out[at + 1] = 0
+                out[at + 2] = 0
+                out[at + 3] = 0
+            } else {
+                for channel in 0..3 {
+                    let numerator = overlay[at + channel].to_u64() * source_alpha * 255
+                        + base[at + channel].to_u64() * base_alpha * inverse_alpha
+                    out[at + channel] = ((numerator + alpha_numerator / 2) / alpha_numerator).to_u8()
+                }
+                out[at + 3] = ((alpha_numerator + 127) / 255).to_u8()
+            }
         }
     }
 }
@@ -64,22 +83,307 @@ priv fn encode_rgba_blocks(rgba: [u8], width: u64, height: u64, mut out: [u8]) f
     if out.len() < bx * by * 16 {
         fail std.Malformed { at: 0 }
     }
-    let block: Vec<u8> = Vec.filled(64, 0)
+    let block: [u8; 64] = [0; 64]
     for block_index in 0..bx * by {
-        for p in 0..16 {
-            let x0 = (block_index % bx) * 4 + p % 4
-            let y0 = (block_index / bx) * 4 + p / 4
-            let x = if x0 >= width { width - 1 } else { x0 }
-            let y = if y0 >= height { height - 1 } else { y0 }
-            let source = (y * width + x) * 4
-            for channel in 0..4 {
-                block[p * 4 + channel] = rgba[source + channel]
+        let block_x = (block_index % bx) * 4
+        let block_y = (block_index / bx) * 4
+        if block_x + 4 <= width && block_y + 4 <= height {
+            for y in 0..4 {
+                let row = std.simd.u8x16.load(rgba, (block_y + y) * width * 4 + block_x * 4)
+                std.simd.u8x16.store(row, mut block, y * 16)
+            }
+        } else {
+            for p in 0..16 {
+                let x0 = (block_index % bx) * 4 + p % 4
+                let y0 = (block_index / bx) * 4 + p / 4
+                let x = if x0 >= width { width - 1 } else { x0 }
+                let y = if y0 >= height { height - 1 } else { y0 }
+                let source = (y * width + x) * 4
+                for channel in 0..4 {
+                    block[p * 4 + channel] = rgba[source + channel]
+                }
             }
         }
         let at = block_index * 16
-        ktx2bc.encode_bc4(block.view_of(), mut out, at)?
-        ktx2bc.encode_bc1(block.view_of(), mut out, at + 8, 0, 0)?
+        ktx2bc.encode_bc4(block, mut out, at)?
+        ktx2bc.encode_bc1(block, mut out, at + 8, 0, 0)?
     }
+}
+
+priv fn solid_rgba(block: [u8]) -> [u8; 4] {
+    let lo = std.bytes.load_u64_le(block, 0)
+    let r = ((lo >> 5) & 0xFF).to_u8()
+    let g = ((lo >> 13) & 0xFF).to_u8()
+    let b = ((lo >> 21) & 0xFF).to_u8()
+    let a = ((lo >> 29) & 0xFF).to_u8()
+    [r, g, b, a]
+}
+
+@inline
+priv fn blend_solid_rgba(base: [u8], overlay: [u8], mut out: [u8]) {
+    let source_alpha = overlay[3].to_u64()
+    let base_alpha = base[3].to_u64()
+    if source_alpha == 0 {
+        if base_alpha == 0 {
+            for channel in 0..4 {
+                out[channel] = 0
+            }
+        } else {
+            for channel in 0..4 {
+                out[channel] = base[channel]
+            }
+        }
+    } else if source_alpha == 255 {
+        for channel in 0..4 {
+            out[channel] = overlay[channel]
+        }
+    } else {
+        let inverse_alpha = 255 - source_alpha
+        let alpha_numerator = source_alpha * 255 + base_alpha * inverse_alpha
+        if alpha_numerator == 0 {
+            for channel in 0..4 {
+                out[channel] = 0
+            }
+        } else {
+            for channel in 0..3 {
+                let numerator = overlay[channel].to_u64() * source_alpha * 255
+                    + base[channel].to_u64() * base_alpha * inverse_alpha
+                out[channel] = ((numerator + alpha_numerator / 2) / alpha_numerator).to_u8()
+            }
+            out[3] = ((alpha_numerator + 127) / 255).to_u8()
+        }
+    }
+}
+
+@inline
+priv fn transparent_preserves(current: [u8], at: u64) -> bool {
+    loop (p: u64 = 0, same: bool = true) {
+        if p >= 16 {
+            break same
+        } else {
+            let i = at + p * 4
+            let preserved = current[i + 3] != 0
+                || (current[i] == 0 && current[i + 1] == 0 && current[i + 2] == 0)
+            continue(p + 1, same && preserved)
+        }
+    }
+}
+
+priv fn try_composite_solid_level(
+        base: [u8], overlays: [u8], n: u32, table: [u64], headers: Vec<ktx2info.Header>,
+        bh: ktx2info.Header, level: u32, width: u64, height: u64
+) -> Option<Vec<u8>> fails { std.Malformed } {
+    if bh.supercompression_scheme != 0 {
+        return .None
+    }
+    let bx = (width + 3) / 4
+    let by = (height + 3) / 4
+    let blocks = bx * by
+    let encoded_base = ktx2tc.level_bytes(base, bh, level)?
+    if blocks == 0 || blocks > encoded_base.len() / 16 {
+        fail std.Malformed { at: 0 }
+    }
+    let current_colors: Vec<u8> = Vec.filled(blocks * 4, 0)
+    for block_index in 0..blocks {
+        let at = block_index * 16
+        let block = encoded_base[at..at + 16]
+        if !ktx2uastc.is_solid(block) {
+            return .None
+        }
+        let color = solid_rgba(block)
+        for channel in 0..4 {
+            current_colors[block_index * 4 + channel] = color[channel]
+        }
+    }
+    let n_u64 = n.to_u64()
+    loop (i: u64 = 0) {
+        if i >= n_u64 {
+            break
+        } else {
+            let off = table[i * 2]
+            let len = table[i * 2 + 1]
+            let overlay = overlays[off..off + len]
+            let oh = headers[i]
+            if oh.supercompression_scheme != 0 {
+                return .None
+            }
+            let encoded = ktx2tc.level_bytes(overlay, oh, level)?
+            if blocks > encoded.len() / 16 {
+                fail std.Malformed { at: 0 }
+            }
+            for block_index in 0..blocks {
+                let at = block_index * 16
+                let block = encoded[at..at + 16]
+                if !ktx2uastc.is_solid(block) {
+                    return .None
+                }
+                let overlay_color = solid_rgba(block)
+                let base_color = [
+                    current_colors[block_index * 4], current_colors[block_index * 4 + 1],
+                    current_colors[block_index * 4 + 2], current_colors[block_index * 4 + 3],
+                ]
+                if overlay_color[3] == 255 {
+                    for channel in 0..4 {
+                        current_colors[block_index * 4 + channel] = overlay_color[channel]
+                    }
+                } else if overlay_color[3] != 0 || current_colors[block_index * 4 + 3] == 0 {
+                    let blended: [u8; 4] = [0; 4]
+                    blend_solid_rgba(base_color, overlay_color, mut blended)
+                    for channel in 0..4 {
+                        current_colors[block_index * 4 + channel] = blended[channel]
+                    }
+                }
+            }
+            continue(i + 1)
+        }
+    }
+    let cur: Vec<u8> = Vec.filled(blocks * 16, 0)
+    for block_index in 0..blocks {
+        let color = [
+            current_colors[block_index * 4], current_colors[block_index * 4 + 1],
+            current_colors[block_index * 4 + 2], current_colors[block_index * 4 + 3],
+        ]
+        let at = block_index * 16
+        cur[at] = color[3]
+        cur[at + 1] = color[3]
+        for i in 2..8 {
+            cur[at + i] = 0
+        }
+        ktx2uastc.encode_solid_bc1_rgb(
+            color[0].to_u64(), color[1].to_u64(), color[2].to_u64(), mut cur.view_of_mut(), at + 8)?
+    }
+    .Some(cur)
+}
+
+@cold
+priv fn composite_blocks_level(
+        base: [u8], overlays: [u8], n: u32, table: [u64], headers: Vec<ktx2info.Header>,
+        bh: ktx2info.Header, level: u32, width: u64, height: u64
+) -> Option<Vec<u8>> fails { std.Malformed } {
+    if bh.supercompression_scheme != 0 {
+        return .None
+    }
+    let bx = (width + 3) / 4
+    let by = (height + 3) / 4
+    let blocks = bx * by
+    let encoded_base = ktx2tc.level_bytes(base, bh, level)?
+    if blocks == 0 || blocks > encoded_base.len() / 16 {
+        fail std.Malformed { at: 0 }
+    }
+    let current: Vec<u8> = Vec.filled(blocks * 64, 0)
+    let solid: Vec<u8> = Vec.filled(blocks, 0)
+    for block_index in 0..blocks {
+        let at = block_index * 16
+        let block = encoded_base[at..at + 16]
+        let current_at = block_index * 64
+        if ktx2uastc.is_solid(block) {
+            let color = solid_rgba(block)
+            for p in 0..16 {
+                for channel in 0..4 {
+                    current[current_at + p * 4 + channel] = color[channel]
+                }
+            }
+            solid[block_index] = 1
+        } else {
+            let pixels: [u8; 64] = [0; 64]
+            ktx2uastcfull.decode_block(block, mut pixels)?
+            for p in 0..64 {
+                current[current_at + p] = pixels[p]
+            }
+        }
+    }
+    let n_u64 = n.to_u64()
+    loop (i: u64 = 0) {
+        if i >= n_u64 {
+            break
+        } else {
+            let off = table[i * 2]
+            let len = table[i * 2 + 1]
+            let overlay = overlays[off..off + len]
+            let oh = headers[i]
+            if oh.supercompression_scheme != 0 {
+                return .None
+            }
+            let encoded = ktx2tc.level_bytes(overlay, oh, level)?
+            if blocks > encoded.len() / 16 {
+                fail std.Malformed { at: 0 }
+            }
+            for block_index in 0..blocks {
+                let at = block_index * 16
+                let block = encoded[at..at + 16]
+                let current_at = block_index * 64
+                let skip_transparent = ktx2uastc.is_solid(block)
+                    && solid_rgba(block)[3] == 0 && transparent_preserves(current, current_at)
+                if skip_transparent {
+                } else if solid[block_index] != 0 && ktx2uastc.is_solid(block) {
+                    let base_color = [current[current_at], current[current_at + 1], current[current_at + 2], current[current_at + 3]]
+                    let overlay_color = solid_rgba(block)
+                    let blended: [u8; 4] = [0; 4]
+                    blend_solid_rgba(base_color, overlay_color, mut blended)
+                    for p in 0..16 {
+                        for channel in 0..4 {
+                            current[current_at + p * 4 + channel] = blended[channel]
+                        }
+                    }
+                } else {
+                    let base_pixels: [u8; 64] = [0; 64]
+                    let overlay_pixels: [u8; 64] = [0; 64]
+                    let next_pixels: [u8; 64] = [0; 64]
+                    for p in 0..64 {
+                        base_pixels[p] = current[current_at + p]
+                    }
+                    if ktx2uastc.is_solid(block) {
+                        let color = solid_rgba(block)
+                        for p in 0..16 {
+                            for channel in 0..4 {
+                                overlay_pixels[p * 4 + channel] = color[channel]
+                            }
+                        }
+                    } else {
+                        ktx2uastcfull.decode_block(block, mut overlay_pixels)?
+                    }
+                    blend_rgba(base_pixels, overlay_pixels, mut next_pixels)?
+                    for p in 0..64 {
+                        current[current_at + p] = next_pixels[p]
+                    }
+                    solid[block_index] = 0
+                }
+            }
+            continue(i + 1)
+        }
+    }
+    let cur: Vec<u8> = Vec.filled(blocks * 16, 0)
+    for block_index in 0..blocks {
+        let current_at = block_index * 64
+        let at = block_index * 16
+        if solid[block_index] != 0 {
+            let color = [current[current_at], current[current_at + 1], current[current_at + 2], current[current_at + 3]]
+            cur[at] = color[3]
+            cur[at + 1] = color[3]
+            for i in 2..8 {
+                cur[at + i] = 0
+            }
+            ktx2uastc.encode_solid_bc1_rgb(
+                color[0].to_u64(), color[1].to_u64(), color[2].to_u64(), mut cur.view_of_mut(), at + 8)?
+        } else {
+            let block_x = (block_index % bx) * 4
+            let block_y = (block_index / bx) * 4
+            let encoded_pixels: [u8; 64] = [0; 64]
+            for p in 0..16 {
+                let x0 = block_x + p % 4
+                let y0 = block_y + p / 4
+                let x = if x0 >= width { width - 1 - block_x } else { p % 4 }
+                let y = if y0 >= height { height - 1 - block_y } else { p / 4 }
+                let source = current_at + (y * 4 + x) * 4
+                for channel in 0..4 {
+                    encoded_pixels[p * 4 + channel] = current[source + channel]
+                }
+            }
+            ktx2bc.encode_bc4(encoded_pixels, mut cur.view_of_mut(), at)?
+            ktx2bc.encode_bc1(encoded_pixels, mut cur.view_of_mut(), at + 8, 0, 0)?
+        }
+    }
+    .Some(cur)
 }
 
 priv fn composite_alpha_inner(base: [u8], overlays: [u8], n: u32, table: [u64], mut out: [u8]) -> u32
@@ -89,6 +393,7 @@ priv fn composite_alpha_inner(base: [u8], overlays: [u8], n: u32, table: [u64], 
     if n_u64 == 0 || table.len() < n_u64 * 2 || bh.level_count == 0 {
         fail std.Malformed { at: 0 }
     }
+    let headers: Vec<ktx2info.Header> = Vec.with_capacity(n_u64)
     loop (i: u64 = 0) {
         if i >= n_u64 {
             break
@@ -104,6 +409,7 @@ priv fn composite_alpha_inner(base: [u8], overlays: [u8], n: u32, table: [u64], 
                || oh.level_count != bh.level_count {
                 fail std.Malformed { at: 0 }
             }
+            headers.push(oh)
             continue(i + 1)
         }
     }
@@ -113,28 +419,40 @@ priv fn composite_alpha_inner(base: [u8], overlays: [u8], n: u32, table: [u64], 
         let h0 = bh.pixel_height >> level
         let width = if w0 == 0 { 1 } else { w0 }
         let height = if h0 == 0 { 1 } else { h0 }
-        let current = ktx2tc.transcode_level_fmt(base, level.to_u32(), ktx2tc.FMT_RGBA32)?
-        let next: Vec<u8> = Vec.filled(current.len(), 0)
-        loop (i: u64 = 0) {
-            if i >= n_u64 {
-                break
+        let solid_level = try_composite_solid_level(
+            base, overlays, n, table, headers, bh, level.to_u32(), width, height)?
+        if solid_level is .Some(cur) {
+            levels.push(cur)
+        } else {
+            let block_level = composite_blocks_level(
+                base, overlays, n, table, headers, bh, level.to_u32(), width, height)?
+            if block_level is .Some(cur) {
+                levels.push(cur)
             } else {
-                let off = table[i * 2]
-                let len = table[i * 2 + 1]
-                let overlay = overlays[off..off + len]
-                let overlay_rgba = ktx2tc.transcode_level_fmt(overlay, level.to_u32(), ktx2tc.FMT_RGBA32)?
-                if current.len() != width * height * 4 || overlay_rgba.len() != width * height * 4 {
-                    fail std.Malformed { at: 0 }
+            let current = ktx2tc.transcode_level_fmt_with_header(base, bh, level.to_u32(), ktx2tc.FMT_RGBA32)?
+            let next: Vec<u8> = Vec.filled(current.len(), 0)
+            loop (i: u64 = 0) {
+                if i >= n_u64 {
+                    break
+                } else {
+                    let off = table[i * 2]
+                    let len = table[i * 2 + 1]
+                    let overlay = overlays[off..off + len]
+                    let overlay_rgba = ktx2tc.transcode_level_fmt_with_header(overlay, headers[i], level.to_u32(), ktx2tc.FMT_RGBA32)?
+                    if current.len() != width * height * 4 || overlay_rgba.len() != width * height * 4 {
+                        fail std.Malformed { at: 0 }
+                    }
+                    blend_rgba(current.view_of(), overlay_rgba.view_of(), mut next.view_of_mut())?
+                    std.mem.swap(mut current, mut next)
+                    continue(i + 1)
                 }
-                blend_rgba(current.view_of(), overlay_rgba.view_of(), mut next.view_of_mut())?
-                std.mem.swap(mut current, mut next)
-                continue(i + 1)
+            }
+            let blocks = ((width + 3) / 4) * ((height + 3) / 4)
+            let cur: Vec<u8> = Vec.filled(blocks * 16, 0)
+            encode_rgba_blocks(current.view_of(), width, height, mut cur.view_of_mut())?
+            levels.push(cur)
             }
         }
-        let blocks = ((width + 3) / 4) * ((height + 3) / 4)
-        let cur: Vec<u8> = Vec.filled(blocks * 16, 0)
-        encode_rgba_blocks(current.view_of(), width, height, mut cur.view_of_mut())?
-        levels.push(cur)
     }
     let written = ktx2info.write_ktx2_levels_into(
         ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels, mut out)?
@@ -380,4 +698,13 @@ test "alpha blend performs source-over and clears fully transparent pixels" {
     blend_rgba(base.view_of(), overlay.view_of(), mut out.view_of_mut())?
     assert out[0] == 150 && out[1] == 125 && out[2] == 125 && out[3] == 255
     assert out[4] == 0 && out[5] == 0 && out[6] == 0 && out[7] == 0
+}
+
+test "alpha blend preserves endpoint colors exactly" {
+    let base: Vec<u8> = [100, 150, 200, 255, 10, 20, 30, 0]
+    let overlay: Vec<u8> = [200, 100, 50, 0, 200, 100, 50, 255]
+    let out: Vec<u8> = Vec.filled(8, 0)
+    blend_rgba(base.view_of(), overlay.view_of(), mut out.view_of_mut())?
+    assert out[0] == 100 && out[1] == 150 && out[2] == 200 && out[3] == 255
+    assert out[4] == 200 && out[5] == 100 && out[6] == 50 && out[7] == 255
 }
