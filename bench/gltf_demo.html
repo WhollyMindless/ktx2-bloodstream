@@ -2,11 +2,11 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Dining Table — original vs WASM composite</title>
+  <title>Dining Table — original vs WASM composites</title>
   <style>
     html, body { margin: 0; height: 100%; overflow: hidden; background: #202020; color: white; font: 14px sans-serif; }
-    #status { position: fixed; z-index: 2; padding: 10px 12px; white-space: pre-wrap; }
-    #views { display: flex; gap: 8px; height: 100vh; padding-top: 58px; box-sizing: border-box; }
+    #status { position: fixed; z-index: 2; padding: 10px 12px; white-space: pre-wrap; font-size: 12px; line-height: 1.35; }
+    #views { display: flex; gap: 8px; height: 100vh; padding-top: 92px; box-sizing: border-box; }
     .view { flex: 1; min-width: 0; display: flex; flex-direction: column; }
     .label { padding: 5px 8px; background: #181818; }
     .canvas-host { flex: 1; min-height: 0; }
@@ -17,15 +17,19 @@
   </script>
 </head>
 <body>
-  <pre id="status">Loading original and composite…</pre>
+  <pre id="status">Loading original and composites…</pre>
   <div id="views">
     <section class="view">
       <div class="label">Original KTX2</div>
       <div id="original" class="canvas-host"></div>
     </section>
     <section class="view">
-      <div class="label">WASM composite (10 overlays)</div>
+      <div class="label">Alpha blend (10 overlays)</div>
       <div id="composite" class="canvas-host"></div>
+    </section>
+    <section class="view">
+      <div class="label">Fast block copy (10 overlays)</div>
+      <div id="fastComposite" class="canvas-host"></div>
     </section>
   </div>
   <script type="module">
@@ -66,6 +70,8 @@
 
     const original = makeView('original');
     const composite = makeView('composite');
+    const fastComposite = makeView('fastComposite');
+    const views = [original, composite, fastComposite];
 
     function resizeView(view) {
       const width = Math.max(1, view.host.clientWidth);
@@ -76,8 +82,7 @@
     }
 
     function resizeAll() {
-      resizeView(original);
-      resizeView(composite);
+      for (const view of views) resizeView(view);
     }
 
     addEventListener('resize', resizeAll);
@@ -108,22 +113,55 @@
     ].map(name => `../testdata/dining_table/ktx2/${name}.ktx2`);
 
     async function loadOriginalAlbedo(view) {
-      const start = performance.now();
+      const fetchStart = performance.now();
       const bytes = await fetchBytes('../testdata/dining_table/ktx2/dining_table_diff_1k.ktx2');
+      const fetchMs = performance.now() - fetchStart;
+      const transcodeStart = performance.now();
       const texture = await makeTexture(view, bytes);
-      return { texture, latency: performance.now() - start };
+      const transcodeMs = performance.now() - transcodeStart;
+      return { texture, fetchMs, transcodeMs };
     }
 
-    async function loadCompositeAlbedo(view) {
-      const start = performance.now();
-      const compositeBytes = await createCompositor();
-      const [albedoBytes, ...overlayBytes] = await Promise.all([
-        fetchBytes('../testdata/dining_table/ktx2/dining_table_diff_1k.ktx2'),
-        ...overlayPaths.map(path => fetchBytes(path)),
-      ]);
-      const merged = await compositeBytes(albedoBytes, overlayBytes, true);
+    let compositeAssetsPromise;
+    function loadCompositeAssets() {
+      if (!compositeAssetsPromise) {
+        compositeAssetsPromise = (async () => {
+          const fetchStart = performance.now();
+          const inputsPromise = Promise.all([
+            fetchBytes('../testdata/dining_table/ktx2/dining_table_diff_1k.ktx2'),
+            ...overlayPaths.map(path => fetchBytes(path)),
+          ]).then(inputs => ({ inputs, fetchMs: performance.now() - fetchStart }));
+
+          const wasmStart = performance.now();
+          const compositorPromise = createCompositor().then(compositeBytes => ({
+            compositeBytes, wasmInitMs: performance.now() - wasmStart,
+          }));
+
+          const [{ compositeBytes, wasmInitMs }, { inputs, fetchMs }] = await Promise.all([
+            compositorPromise, inputsPromise,
+          ]);
+          const [albedoBytes, ...overlayBytes] = inputs;
+          return { compositeBytes, albedoBytes, overlayBytes, fetchMs, wasmInitMs };
+        })();
+      }
+      return compositeAssetsPromise;
+    }
+
+    async function loadCompositeAlbedo(view, assets, alpha) {
+      const compositeStart = performance.now();
+      const merged = await assets.compositeBytes(assets.albedoBytes, assets.overlayBytes, alpha);
+      const compositeMs = performance.now() - compositeStart;
+      const transcodeStart = performance.now();
       const texture = await makeTexture(view, merged);
-      return { texture, latency: performance.now() - start };
+      const transcodeMs = performance.now() - transcodeStart;
+      return { texture, compositeMs, transcodeMs };
+    }
+
+    async function loadCompositePair() {
+      const assets = await loadCompositeAssets();
+      const alpha = await loadCompositeAlbedo(composite, assets, true);
+      const fast = await loadCompositeAlbedo(fastComposite, assets, false);
+      return { assets, alpha, fast };
     }
 
     function fitView(view, object) {
@@ -149,17 +187,28 @@
       syncing = false;
     }
 
-    original.controls.addEventListener('change', () => syncCamera(original, composite));
-    composite.controls.addEventListener('change', () => syncCamera(composite, original));
+    for (const source of views) {
+      source.controls.addEventListener('change', () => {
+        for (const target of views) {
+          if (target !== source) syncCamera(source, target);
+        }
+      });
+    }
 
-    function prepareMaterials(root, albedo = null) {
+    function prepareMaterials(root, albedo = null, transparent = false) {
       root.traverse((object) => {
         if (!object.isMesh) return;
         const isCloth = object.name.toLowerCase().includes('cloth');
         const materials = Array.isArray(object.material) ? object.material : [object.material];
         const prepared = materials.map((material) => {
           const next = material.clone();
-          if (isCloth) next.side = THREE.FrontSide;
+          if (isCloth) {
+            next.side = THREE.FrontSide;
+            if (transparent) {
+              next.transparent = true;
+              next.depthWrite = false;
+            }
+          }
           if (albedo) next.map = albedo;
           next.needsUpdate = true;
           return next;
@@ -170,25 +219,37 @@
 
     async function loadDemo() {
       try {
-        const [originalAlbedo, compositeAlbedo, originalGltf, compositeGltf] = await Promise.all([
+        const [originalAlbedo, compositeAlbedos, originalGltf] = await Promise.all([
           loadOriginalAlbedo(original),
-          loadCompositeAlbedo(composite),
+          loadCompositePair(),
           original.gltfLoader.loadAsync('../testdata/dining_table/dining_table_wasm.gltf'),
-          composite.gltfLoader.loadAsync('../testdata/dining_table/dining_table_wasm.gltf'),
         ]);
+        const compositeScene = originalGltf.scene.clone(true);
+        const fastScene = originalGltf.scene.clone(true);
 
         prepareMaterials(originalGltf.scene, originalAlbedo.texture);
-        prepareMaterials(compositeGltf.scene, compositeAlbedo.texture);
+        prepareMaterials(compositeScene, compositeAlbedos.alpha.texture, true);
+        prepareMaterials(fastScene, compositeAlbedos.fast.texture);
 
         original.scene.add(originalGltf.scene);
-        composite.scene.add(compositeGltf.scene);
+        composite.scene.add(compositeScene);
+        fastComposite.scene.add(fastScene);
         fitView(original, originalGltf.scene);
-        composite.camera.position.copy(original.camera.position);
-        composite.camera.quaternion.copy(original.camera.quaternion);
-        composite.controls.target.copy(original.controls.target);
-        composite.camera.lookAt(composite.controls.target);
-        composite.controls.update();
-        status.textContent = `Original KTX load: ${originalAlbedo.latency.toFixed(1)} ms | Composite load (11 textures): ${compositeAlbedo.latency.toFixed(1)} ms\nOriginal KTX2 (left) vs WASM composite (right) — rotate either view`;
+        for (const view of [composite, fastComposite]) {
+          view.camera.position.copy(original.camera.position);
+          view.camera.quaternion.copy(original.camera.quaternion);
+          view.controls.target.copy(original.controls.target);
+          view.camera.lookAt(view.controls.target);
+          view.controls.update();
+        }
+
+        const { assets, alpha, fast } = compositeAlbedos;
+        status.textContent = [
+          `Original: fetch ${originalAlbedo.fetchMs.toFixed(1)} ms + transcode ${originalAlbedo.transcodeMs.toFixed(1)} ms`,
+          `Alpha: composite ${alpha.compositeMs.toFixed(1)} ms + transcode ${alpha.transcodeMs.toFixed(1)} ms | Fast: composite ${fast.compositeMs.toFixed(1)} ms + transcode ${fast.transcodeMs.toFixed(1)} ms`,
+          `Shared inputs: fetch ${assets.fetchMs.toFixed(1)} ms + WASM init ${assets.wasmInitMs.toFixed(1)} ms`,
+          `Rotate any view — fast path copies opaque blocks only`,
+        ].join('\n');
       } catch (error) {
         status.textContent = `Could not load the demo: ${error}`;
         console.error(error);
@@ -199,10 +260,10 @@
 
     function animate() {
       requestAnimationFrame(animate);
-      original.controls.update();
-      composite.controls.update();
-      original.renderer.render(original.scene, original.camera);
-      composite.renderer.render(composite.scene, composite.camera);
+      for (const view of views) {
+        view.controls.update();
+        view.renderer.render(view.scene, view.camera);
+      }
     }
     animate();
   </script>
