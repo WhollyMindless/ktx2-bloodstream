@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>KTX2 Bloodstream — simple Three.js scene</title>
+  <style>body { margin: 0; }</style>
+  <script type="importmap">
+    {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.182.0/examples/jsm/"}}
+  </script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
+import { createCompositor } from './ktx2web.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 100);
+camera.position.z = 3;
+
+const load = async (path) => new Uint8Array(await (await fetch(path)).arrayBuffer());
+const [base, overlay] = await Promise.all([
+  load('../testdata/test_uastc.ktx2'),
+  load('../testdata/mip_overlay.ktx2'),
+]);
+const composite = await createCompositor();
+const bytes = await composite(base, [overlay]);
+
+const loader = new KTX2Loader();
+loader.detectSupport(renderer);
+const url = URL.createObjectURL(new Blob([bytes]));
+const texture = await loader.loadAsync(url);
+URL.revokeObjectURL(url);
+// Three.js r182 labels these BC3 blocks as DXT3; they are BC3/DXT5.
+if (texture.format === THREE.RGBA_S3TC_DXT3_Format) {
+  texture.format = THREE.RGBA_S3TC_DXT5_Format;
+}
+texture.colorSpace = THREE.SRGBColorSpace;
+
+const cube = new THREE.Mesh(
+  new THREE.BoxGeometry(),
+  new THREE.MeshBasicMaterial({ map: texture }),
+);
+scene.add(cube);
+
+renderer.setAnimationLoop(() => {
+  cube.rotation.y += 0.01;
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

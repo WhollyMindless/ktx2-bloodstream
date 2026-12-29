@@ -1,6 +1,6 @@
 # KTX2 Bloodstream
 
-Combine an infinite number of KTX2 files into a single combined texture. It's freakishly fast!
+Combine KTX2 textures into one BC3 KTX2 texture.
 
 | Platform | 5 overlays | 10 overlays | 15 overlays | 20 overlays |
 | --- | ---: | ---: | ---: | ---: |
@@ -9,35 +9,30 @@ Combine an infinite number of KTX2 files into a single combined texture. It's fr
 
 KTX2 is a texture file format. BC3 is the compressed GPU format used for the output. Mip levels are smaller copies used at a distance.
 
-`KTX2 Bloodstream` combines a base texture with one or more overlays and returns a new KTX2 texture, masking off of transparencies or key color (as with normal maps). Add it to an HTML or WebGL project to create color, normal, and material maps without manually merging pixels.
+`KTX2 Bloodstream` combines a base texture with one or more overlays and returns a new KTX2 texture. Add it to an HTML or WebGL project to create color, normal, and material maps without manually merging pixels.
 
 ![A base texture, an overlay, and their combined result](bench/demo.png)
 
-[Try the live demo](https://abogartz.github.io/ktx2-bloodstream/bench/three_viewer.html) to see the result on a rotating 3D cube.
+Start with [`bench/simple.html`](bench/simple.html): a rotating cube using one base texture and one overlay. [Try the benchmark demo](https://abogartz.github.io/ktx2-bloodstream/bench/three_viewer.html) for the full viewer.
 
 ## Use in HTML / WebGL
 
-The browser module is `bench/ktx2web.wasm`. It exports `ktx2web_composite` and `ktx2web_composite_keyed`, which return a new KTX2 texture.
-
-1. Serve the WASM module and your KTX2 inputs from your site.
-2. Load the module and call the compositor with your base and overlay bytes.
-3. Pass the returned bytes to your WebGL texture loader.
-
-The complete Three.js example is [`bench/three_viewer.html`](bench/three_viewer.html). The smaller HTML API example is [`bench/web_bench.html`](bench/web_bench.html). Both handle WASM memory and overlay packing.
-
-After your Three.js renderer is set up, the final step is:
+The browser module is `bench/ktx2web.wasm`. [`bench/ktx2web.js`](bench/ktx2web.js) handles loading it, allocating memory, and packing overlays. The complete minimal Three.js scene is [`bench/simple.html`](bench/simple.html).
 
 ```js
+import { createCompositor } from './ktx2web.js';
+
+const composite = await createCompositor();
+const bytes = await composite(baseBytes, [overlayBytes]);
+
 const loader = new KTX2Loader();
 loader.detectSupport(renderer);
-
-const url = URL.createObjectURL(
-  new Blob([compositeBytes], { type: 'application/octet-stream' })
-);
+const url = URL.createObjectURL(new Blob([bytes]));
 const texture = await loader.loadAsync(url);
+URL.revokeObjectURL(url);
 ```
 
-`compositeBytes` is the KTX2 data returned by the compositor. The complete viewer also includes the Three.js BC3/DXT5 format correction needed for these outputs.
+`baseBytes` and `overlayBytes` are `Uint8Array` objects containing KTX2 files. The simple example also includes the Three.js BC3/DXT5 format correction needed for these outputs. The larger [`bench/three_viewer.html`](bench/three_viewer.html) demonstrates benchmarks and keyed normal maps.
 
 ### Run the examples locally
 
@@ -48,7 +43,7 @@ The hosted demo needs no local build. To rebuild the browser module, install Blo
 python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-Open `http://127.0.0.1:8000/bench/three_viewer.html`.
+Open `http://127.0.0.1:8000/bench/simple.html` for the minimal scene, or `http://127.0.0.1:8000/bench/three_viewer.html` for the benchmark viewer.
 
 ## Native tools (optional)
 
