@@ -182,7 +182,37 @@ function outputCapacity(bytes) {
   return blocks * 16 + levelCount * 24 + 8192;
 }
 
-async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS, keyOn = null) {
+async function preparePacked(overlayBytes) {
+  await ensureModule();
+  const targetMB = 256;
+  const curMB = state.mem.buffer.byteLength / 1048576;
+  if (curMB < targetMB) {
+    state.mem.grow(Math.ceil((targetMB - curMB) * 1048576 / 65536));
+  }
+  const start = performance.now();
+  const total = overlayBytes.reduce((sum, bytes) => sum + bytes.length, 0);
+  let ovPtr = 0;
+  let tablePtr = 0;
+  try {
+    ovPtr = alloc(total);
+    tablePtr = alloc(overlayBytes.length * 16);
+    const table = new BigUint64Array(state.mem.buffer, tablePtr, overlayBytes.length * 2);
+    let off = 0;
+    for (let i = 0; i < overlayBytes.length; i++) {
+      heap8().set(overlayBytes[i], ovPtr + off);
+      table[i * 2] = BigInt(off);
+      table[i * 2 + 1] = BigInt(overlayBytes[i].length);
+      off += overlayBytes[i].length;
+    }
+    return { ovPtr, tablePtr, total, prepareMs: performance.now() - start };
+  } catch (error) {
+    if (ovPtr) state.exports.blood_free(ovPtr, total);
+    if (tablePtr) state.exports.blood_free(tablePtr, overlayBytes.length * 16);
+    throw error;
+  }
+}
+
+async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS, keyOn = null, shared = null) {
   await ensureModule();
   const targetMB = 256;
   const curMB = state.mem.buffer.byteLength / 1048576;
@@ -194,7 +224,7 @@ async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS, key
   if (count === 0) throw new Error('merge requires at least one overlay');
   if (!Number.isInteger(runs) || runs < 1) throw new Error('runs must be at least 1');
   const prepareStart = performance.now();
-  const total = overlayBytes.reduce((sum, bytes) => sum + bytes.length, 0);
+  const total = shared ? shared.total : overlayBytes.reduce((sum, bytes) => sum + bytes.length, 0);
   const allocations = [];
   const trackedAlloc = (n, align = 16) => {
     const p = alloc(n, align);
@@ -204,19 +234,21 @@ async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS, key
 
   try {
     const basePtr = trackedAlloc(baseBytes.length);
-    const ovPtr = trackedAlloc(total);
-    const tablePtr = trackedAlloc(count * 16);
+    const ovPtr = shared ? shared.ovPtr : trackedAlloc(total);
+    const tablePtr = shared ? shared.tablePtr : trackedAlloc(count * 16);
     const outCap = outputCapacity(baseBytes);
     const outPtr = trackedAlloc(outCap);
 
     heap8().set(baseBytes, basePtr);
-    let off = 0;
-    const table = new BigUint64Array(state.mem.buffer, tablePtr, count * 2);
-    for (let i = 0; i < count; i++) {
-      heap8().set(overlayBytes[i], ovPtr + off);
-      table[i * 2] = BigInt(off);
-      table[i * 2 + 1] = BigInt(overlayBytes[i].length);
-      off += overlayBytes[i].length;
+    if (!shared) {
+      let off = 0;
+      const table = new BigUint64Array(state.mem.buffer, tablePtr, count * 2);
+      for (let i = 0; i < count; i++) {
+        heap8().set(overlayBytes[i], ovPtr + off);
+        table[i * 2] = BigInt(off);
+        table[i * 2 + 1] = BigInt(overlayBytes[i].length);
+        off += overlayBytes[i].length;
+      }
     }
 
     const prepareMs = performance.now() - prepareStart;
@@ -241,7 +273,7 @@ async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS, key
       }
     }
     const latencyMs = times.reduce((sum, value) => sum + value, 0) / times.length;
-    return { bytes, written, latencyMs, prepareMs, totalMs: prepareMs + latencyMs, minMs: Math.min(...times), maxMs: Math.max(...times), runs };
+    return { bytes, written, latencyMs, prepareMs, sharedPrepareMs: shared ? shared.prepareMs : 0, totalMs: prepareMs + latencyMs, minMs: Math.min(...times), maxMs: Math.max(...times), runs };
   } finally {
     for (let i = allocations.length - 1; i >= 0; i--) {
       state.exports.blood_free(allocations[i][0], allocations[i][1]);
@@ -249,9 +281,9 @@ async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS, key
   }
 }
 
-async function mergeMap(name, benchmark) {
+async function mergeMap(name, benchmark, shared = null) {
   if (name === 'albedo') {
-    return merge(benchmark.base, benchmark.overlays, true, RUNS);
+    return merge(benchmark.base, benchmark.overlays, true, RUNS, null, shared);
   }
   if (name === 'normal') {
     const overlay = await fetchBytes('../testdata/visual/normal_grid.ktx2');
@@ -305,8 +337,10 @@ async function main() {
   status.textContent = 'Loading 20-overlay benchmark fixtures…';
   const benchmark = await loadBenchmarkInputs();
 
+  const shared = await preparePacked(benchmark.overlays);
+  try {
   status.textContent = 'Merging albedo, normal, and metallic/roughness with WASM…';
-  const albedoResult = await mergeMap('albedo', benchmark);
+  const albedoResult = await mergeMap('albedo', benchmark, shared);
   const normalResult = await mergeMap('normal', benchmark);
   const metallicResult = await mergeMap('metallic_roughness', benchmark);
   showPreview('albedo · WASM', albedoResult.bytes);
@@ -393,8 +427,10 @@ async function main() {
       : `Merging combo: base + ${count} overlays…`;
     const result = count === COUNT
       ? albedoResult
-      : await merge(base, overlays.slice(0, count), false);
-    combos.push({ count, written: result.written, latencyMs: result.latencyMs, prepareMs: result.prepareMs, totalMs: result.totalMs, minMs: result.minMs, maxMs: result.maxMs, runs: result.runs });
+      : await merge(base, overlays.slice(0, count), false, RUNS, null, shared);
+    // Albedo plus the three new combo merges share one packed input buffer.
+    const prepareMs = result.prepareMs + result.sharedPrepareMs / 4;
+    combos.push({ count, written: result.written, latencyMs: result.latencyMs, prepareMs, sharedPrepareMs: result.sharedPrepareMs, totalMs: prepareMs + result.latencyMs, minMs: result.minMs, maxMs: result.maxMs, runs: result.runs });
   }
 
   const comboLines = combos.map(combo =>
@@ -421,6 +457,10 @@ async function main() {
     normalColorSpace: normal.colorSpace,
   };
   window.wasmViewerReady = true;
+  } finally {
+    state.exports.blood_free(shared.ovPtr, shared.total);
+    state.exports.blood_free(shared.tablePtr, benchmark.overlays.length * 16);
+  }
 }
 
 window.wasmViewer = { initModule, merge };

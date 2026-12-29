@@ -84,15 +84,8 @@ priv fn composite_inner(base: [u8], overlays: [u8], n: u32, table: [u64], mut ou
         }
         levels.push(cur)
     }
-    let ktx = ktx2info.write_ktx2_levels(
-        ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels)?
-    if ktx.len() > out.len() {
-        fail std.Malformed { at: 0 }
-    }
-    let k = ktx.len()
-    for i in 0..k {
-        out[i] = ktx[i]
-    }
+    let k = ktx2info.write_ktx2_levels_into(
+        ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels, mut out)?
     k.to_u32()
 }
 
@@ -145,15 +138,8 @@ priv fn composite_keyed_inner(base: [u8], overlays: [u8], n: u32, table: [u64], 
         }
         levels.push(cur)
     }
-    let ktx = ktx2info.write_ktx2_levels(
-        ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels)?
-    if ktx.len() > out.len() {
-        fail std.Malformed { at: 0 }
-    }
-    let k = ktx.len()
-    for i in 0..k {
-        out[i] = ktx[i]
-    }
+    let k = ktx2info.write_ktx2_levels_into(
+        ktx2info.VK_BC3_UNORM_BLOCK, bh.pixel_width, bh.pixel_height, levels, mut out)?
     k.to_u32()
 }
 

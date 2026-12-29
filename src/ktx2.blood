@@ -315,6 +315,98 @@ pub fn write_ktx2_levels(
     b
 }
 
+priv fn put_u32_at(mut d: [u8], at: u64, v: u64) {
+    d[at] = (v & 0xFF).to_u8()
+    d[at + 1] = ((v >> 8) & 0xFF).to_u8()
+    d[at + 2] = ((v >> 16) & 0xFF).to_u8()
+    d[at + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+priv fn put_u64_at(mut d: [u8], at: u64, v: u64) {
+    put_u32_at(mut d, at, v & 0xFFFFFFFF)
+    put_u32_at(mut d, at + 4, (v >> 32) & 0xFFFFFFFF)
+}
+
+priv fn zero_range(mut d: [u8], start: u64, end: u64) {
+    loop (p: u64 = start) {
+        if p >= end {
+            break
+        } else {
+            d[p] = 0
+            continue(p + 1)
+        }
+    }
+}
+
+pub fn write_ktx2_levels_into(
+        vk_format: u64, pixel_width: u64, pixel_height: u64, levels: Vec<Vec<u8>>, mut out: [u8]) -> u64
+        fails { std.Malformed } {
+    if levels.len() == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    let dfd = dfd_for(vk_format)?
+    let level_count = levels.len()
+    let dfd_offset: u64 = HEADER_SIZE + level_count * LEVEL_SIZE
+    let after_dfd = dfd_offset + dfd.len()
+    let data_offset = after_dfd + (LEVEL_ALIGN - (after_dfd % LEVEL_ALIGN)) % LEVEL_ALIGN
+    let offsets: Vec<u64> = Vec.with_capacity(level_count)
+    let cursor = loop (i: u64 = 0, at: u64 = data_offset) {
+        if i >= level_count {
+            break at
+        } else {
+            let len = levels[i].len()
+            offsets.push(at)
+            let next = at + len
+            if i + 1 < level_count {
+                continue(i + 1, next + (LEVEL_ALIGN - (next % LEVEL_ALIGN)) % LEVEL_ALIGN)
+            } else {
+                continue(i + 1, next)
+            }
+        }
+    }
+    if out.len() < cursor {
+        fail std.Malformed { at: 0 }
+    }
+    for i in 0..12 {
+        out[i] = id_byte(i)
+    }
+    put_u32_at(mut out, 12, vk_format)
+    put_u32_at(mut out, 16, 1)
+    put_u32_at(mut out, 20, pixel_width)
+    put_u32_at(mut out, 24, pixel_height)
+    put_u32_at(mut out, 28, 0)
+    put_u32_at(mut out, 32, 0)
+    put_u32_at(mut out, 36, 1)
+    put_u32_at(mut out, 40, level_count)
+    put_u32_at(mut out, 44, 0)
+    put_u32_at(mut out, 48, dfd_offset)
+    put_u32_at(mut out, 52, dfd.len())
+    put_u32_at(mut out, 56, 0)
+    put_u32_at(mut out, 60, 0)
+    put_u64_at(mut out, 64, 0)
+    put_u64_at(mut out, 72, 0)
+    for i in 0..level_count {
+        let at = HEADER_SIZE + i * LEVEL_SIZE
+        put_u64_at(mut out, at, offsets[i])
+        put_u64_at(mut out, at + 8, levels[i].len())
+        put_u64_at(mut out, at + 16, levels[i].len())
+    }
+    for i in 0..dfd.len() {
+        out[dfd_offset + i] = dfd[i]
+    }
+    zero_range(mut out, after_dfd, data_offset)
+    for i in 0..level_count {
+        let level = levels[i]
+        let at = offsets[i]
+        for k in 0..level.len() {
+            out[at + k] = level[k]
+        }
+        let next = if i + 1 < level_count { offsets[i + 1] } else { cursor }
+        zero_range(mut out, at + level.len(), next)
+    }
+    cursor
+}
+
 pub fn write_ktx2(vk_format: u64, pixel_width: u64, pixel_height: u64, level: [u8]) -> Vec<u8>
         fails { std.Malformed } {
     let levels: Vec<Vec<u8>> = Vec.new()
@@ -482,6 +574,31 @@ test "KTX2 level writer properties round-trip generated chains" {
             std.Malformed { .. } => false
         }
     }
+}
+
+test "direct level writer matches allocating writer and rejects short output" {
+    let input: Vec<Vec<u8>> = Vec.new()
+    input.push(Vec.filled(16, 0x11))
+    input.push(Vec.filled(32, 0x22))
+    input.push(Vec.filled(16, 0x33))
+    let expected = write_ktx2_levels(
+        VK_BC3_UNORM_BLOCK, 256, 256, input)?
+    let out: Vec<u8> = Vec.filled(expected.len(), 0xAA)
+    let written = write_ktx2_levels_into(
+        VK_BC3_UNORM_BLOCK, 256, 256, input, mut out.view_of_mut())?
+    assert written == expected.len()
+    for i in 0..expected.len() {
+        assert out[i] == expected[i]
+    }
+    let short: Vec<u8> = Vec.filled(1, 0)
+    let failed = try {
+        let _ = write_ktx2_levels_into(
+            VK_BC3_UNORM_BLOCK, 256, 256, input, mut short.view_of_mut())?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert failed
 }
 
 test "write_ktx2_levels round-trips every mip level" {
