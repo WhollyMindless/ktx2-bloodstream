@@ -15,7 +15,7 @@ body { margin: 0; background: #181818; color: white; font: 16px sans-serif; }
 #stage canvas { display: block; width: min(90vmin, 768px); height: min(90vmin, 768px); margin: auto; }
 </style>
 <script type="importmap">
-{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.182.0/examples/jsm/"}}
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.183.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.183.0/examples/jsm/"}}
 </script>
 </head>
 <body>
@@ -317,10 +317,6 @@ async function makeTexture(loader, bytes, colorSpace) {
   const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
   try {
     const texture = await loader.loadAsync(url);
-    // Three.js r182 labels BC3 as DXT3; these WASM outputs are BC3/DXT5 blocks.
-    if (texture.format === THREE.RGBA_S3TC_DXT3_Format) {
-      texture.format = THREE.RGBA_S3TC_DXT5_Format;
-    }
     texture.colorSpace = colorSpace;
     texture.minFilter = THREE.LinearFilter;
     texture.magFilter = THREE.LinearFilter;
@@ -363,7 +359,7 @@ async function main() {
   camera.lookAt(0, 0, 0);
 
   const environment = await new RGBELoader().loadAsync(
-    'https://cdn.jsdelivr.net/gh/mrdoob/three.js@r182/examples/textures/equirectangular/venice_sunset_1k.hdr');
+    'https://cdn.jsdelivr.net/gh/mrdoob/three.js@r183/examples/textures/equirectangular/venice_sunset_1k.hdr');
   environment.mapping = THREE.EquirectangularReflectionMapping;
   // Prefilter the HDR for roughness-aware reflections.
   const pmrem = new THREE.PMREMGenerator(renderer);

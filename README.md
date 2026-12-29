@@ -1,19 +1,19 @@
 # KTX2 Bloodstream
 
-Combine KTX2 textures into one BC3 KTX2 texture.
+![Animated overview: swap one material tile and upload one combined KTX2 texture](bench/hero.gif)
+
+Combine an infinite number of KTX2 files into a single combined texture. It's freakishly fast!
 
 | Platform | 5 overlays | 10 overlays | 15 overlays | 20 overlays |
 | --- | ---: | ---: | ---: | ---: |
 | Chromium | 8.32 ms | 15.06 ms | 23.04 ms | 29.18 ms |
 | Android | — | — | — | 50 ms |
 
+[Static hero preview](bench/hero.png) · [Try the WebGL demo](https://abogartz.github.io/ktx2-bloodstream/bench/three_viewer.html) · [Minimal Three.js example](bench/simple.html)
+
 KTX2 is a texture file format. BC3 is the compressed GPU format used for the output. Mip levels are smaller copies used at a distance.
 
 `KTX2 Bloodstream` combines a base texture with one or more overlays and returns a new KTX2 texture. Add it to an HTML or WebGL project to create color, normal, and material maps without manually merging pixels.
-
-![A base texture, an overlay, and their combined result](bench/demo.png)
-
-Start with [`bench/simple.html`](bench/simple.html): a rotating cube using one base texture and one overlay. [Try the benchmark demo](https://abogartz.github.io/ktx2-bloodstream/bench/three_viewer.html) for the full viewer.
 
 ## Use in HTML / WebGL
 
@@ -32,7 +32,7 @@ const texture = await loader.loadAsync(url);
 URL.revokeObjectURL(url);
 ```
 
-`baseBytes` and `overlayBytes` are `Uint8Array` objects containing KTX2 files. The simple example also includes the Three.js BC3/DXT5 format correction needed for these outputs. The larger [`bench/three_viewer.html`](bench/three_viewer.html) demonstrates benchmarks and keyed normal maps.
+`baseBytes` and `overlayBytes` are `Uint8Array` objects containing KTX2 files. The examples use Three.js 0.183.0, which handles the BC3/DXT5 output directly. The larger [`bench/three_viewer.html`](bench/three_viewer.html) demonstrates benchmarks and keyed normal maps.
 
 ### Run the examples locally
 

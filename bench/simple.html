@@ -5,7 +5,7 @@
   <title>KTX2 Bloodstream — simple Three.js scene</title>
   <style>body { margin: 0; }</style>
   <script type="importmap">
-    {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.182.0/examples/jsm/"}}
+    {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.183.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.183.0/examples/jsm/"}}
   </script>
 </head>
 <body>
@@ -35,10 +35,6 @@ loader.detectSupport(renderer);
 const url = URL.createObjectURL(new Blob([bytes]));
 const texture = await loader.loadAsync(url);
 URL.revokeObjectURL(url);
-// Three.js r182 labels these BC3 blocks as DXT3; they are BC3/DXT5.
-if (texture.format === THREE.RGBA_S3TC_DXT3_Format) {
-  texture.format = THREE.RGBA_S3TC_DXT5_Format;
-}
 texture.colorSpace = THREE.SRGBColorSpace;
 
 const cube = new THREE.Mesh(
