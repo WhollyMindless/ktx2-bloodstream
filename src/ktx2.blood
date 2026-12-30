@@ -10,6 +10,20 @@ pub const HEADER_SIZE: u64 = 80
 
 pub const LEVEL_SIZE: u64 = 24
 
+pub const MAX_LEVEL_COUNT: u64 = 64
+
+pub const MAX_RGBA_BYTES: u64 = 268435456
+
+pub fn validate_rgba_dimensions(width: u64, height: u64) fails { std.Malformed } {
+    if width == 0 || height == 0 || width > MAX_RGBA_BYTES / 4 {
+        fail std.Malformed { at: 0 }
+    }
+    let row_bytes = width * 4
+    if height > MAX_RGBA_BYTES / row_bytes {
+        fail std.Malformed { at: 0 }
+    }
+}
+
 pub struct Header {
     vk_format: u64,
     type_size: u64,
@@ -63,15 +77,26 @@ pub fn parse_header(d: [u8]) -> Header fails { std.Malformed } {
     if d.len() < HEADER_SIZE || !has_identifier(d) {
         fail std.Malformed { at: 0 }
     }
+    let width = u32_at(d, 20)
+    let height = u32_at(d, 24)
+    let level_count = u32_at(d, 40)
+    if level_count > MAX_LEVEL_COUNT {
+        fail std.Malformed { at: 40 }
+    }
+    let need = HEADER_SIZE + level_count * LEVEL_SIZE
+    if d.len() < need {
+        fail std.Malformed { at: HEADER_SIZE }
+    }
+    validate_rgba_dimensions(width, height)?
     Header {
         vk_format: u32_at(d, 12),
         type_size: u32_at(d, 16),
-        pixel_width: u32_at(d, 20),
-        pixel_height: u32_at(d, 24),
+        pixel_width: width,
+        pixel_height: height,
         pixel_depth: u32_at(d, 28),
         layer_count: u32_at(d, 32),
         face_count: u32_at(d, 36),
-        level_count: u32_at(d, 40),
+        level_count: level_count,
         supercompression_scheme: u32_at(d, 44),
         dfd_byte_offset: u32_at(d, 48),
         dfd_byte_length: u32_at(d, 52),
@@ -477,6 +502,19 @@ test "parses header and level index" {
     assert levels.len() == 11
     assert levels[0].byte_length == 4096
     assert levels[10].byte_length == 4096 - 10
+}
+
+test "header rejects unsafe mip counts dimensions and truncated indexes" {
+    let too_many = fake_ktx2(4, 4, 65)
+    let count_failed = try { let _ = parse_header(too_many.view_of())?; false } catch { std.Malformed { .. } => true }
+    assert count_failed
+    let huge = fake_ktx2(0xFFFFFFFF, 0xFFFFFFFF, 1)
+    let size_failed = try { let _ = parse_header(huge.view_of())?; false } catch { std.Malformed { .. } => true }
+    assert size_failed
+    let truncated = fake_ktx2(4, 4, 2)
+    let short = truncated.view_of()[..80]
+    let index_failed = try { let _ = parse_header(short)?; false } catch { std.Malformed { .. } => true }
+    assert index_failed
 }
 
 test "describe mentions dimensions, levels and scheme" {

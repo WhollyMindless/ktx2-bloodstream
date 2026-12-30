@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+
+const tests = [];
+const test = (name, run) => tests.push({ name, run });
+
+function bytes(path) {
+  return fs.readFileSync(new URL(path, import.meta.url));
+}
+
+function makeKtx2({ width = 4, height = 4, levels = 1 } = {}) {
+  const size = 80 + levels * 24 + levels * 16;
+  const result = new Uint8Array(size);
+  result.set([0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const view = new DataView(result.buffer);
+  const put32 = (at, value) => view.setUint32(at, value >>> 0, true);
+  const put64 = (at, value) => view.setBigUint64(at, BigInt(value), true);
+  put32(12, 0);
+  put32(16, 1);
+  put32(20, width);
+  put32(24, height);
+  put32(28, 0);
+  put32(32, 0);
+  put32(36, 1);
+  put32(40, levels);
+  put32(44, 0);
+  const dataStart = 80 + levels * 24;
+  for (let level = 0; level < levels; level++) {
+    put64(80 + level * 24, dataStart + level * 16);
+    put64(88 + level * 24, 16);
+    put64(96 + level * 24, 16);
+    result[dataStart + level * 16] = 0x17;
+  }
+  return result;
+}
+
+async function instantiate(path) {
+  const { instance } = await WebAssembly.instantiate(bytes(path), {});
+  const wasm = instance.exports;
+  wasm.__wasm_call_ctors();
+  return wasm;
+}
+
+function allocation(wasm, size) {
+  const pointer = wasm.blood_alloc(size, 16) >>> 0;
+  assert.notEqual(pointer, 0, `allocation failed for ${size}`);
+  return pointer;
+}
+
+async function compositeResult(path, input, exportName = 'ktx2web_composite') {
+  const wasm = await instantiate(path);
+  const inputPointer = allocation(wasm, input.length);
+  const overlayPointer = allocation(wasm, input.length);
+  const tablePointer = allocation(wasm, 16);
+  const outputPointer = allocation(wasm, 1024 * 1024);
+  const allocations = [
+    [inputPointer, input.length], [overlayPointer, input.length],
+    [tablePointer, 16], [outputPointer, 1024 * 1024],
+  ];
+  try {
+    new Uint8Array(wasm.memory.buffer).set(input, inputPointer);
+    new Uint8Array(wasm.memory.buffer).set(input, overlayPointer);
+    new BigUint64Array(wasm.memory.buffer, tablePointer, 2).set([0n, BigInt(input.length)]);
+    const args = [inputPointer, input.length, overlayPointer, input.length, 1,
+      tablePointer, 2, outputPointer, 1024 * 1024];
+    if (exportName === 'ktx2web_composite_keyed') args.push(0x8080ff, 8);
+    return { result: wasm[exportName](...args) >>> 0, memory: wasm.memory.buffer.byteLength };
+  } finally {
+    for (const [pointer, size] of allocations.reverse()) wasm.blood_free(pointer, size);
+  }
+}
+
+async function decodeResult(path, input, level) {
+  const wasm = await instantiate(path);
+  const inputPointer = allocation(wasm, input.length);
+  const outputPointer = allocation(wasm, 64);
+  try {
+    new Uint8Array(wasm.memory.buffer).set(input, inputPointer);
+    return { result: wasm.ktx2web_decode_rgba_level(inputPointer, input.length, level, outputPointer, 64) >>> 0,
+      memory: wasm.memory.buffer.byteLength };
+  } finally {
+    wasm.blood_free(outputPointer, 64);
+    wasm.blood_free(inputPointer, input.length);
+  }
+}
+
+for (const path of ['./ktx2web.wasm', './ktx2web_decoded.wasm']) {
+  test(`${path}: unsafe mip counts return malformed instead of trapping`, async () => {
+    const input = makeKtx2({ levels: 65 });
+    for (const name of ['ktx2web_composite', 'ktx2web_composite_alpha', 'ktx2web_composite_keyed']) {
+      const { result } = await compositeResult(path, input, name);
+      assert.equal(result, 0, name);
+    }
+    const { result } = await decodeResult(path, input, 64);
+    assert.equal(result, 0);
+  });
+
+  test(`${path}: truncated level indexes are rejected`, async () => {
+    const input = makeKtx2({ levels: 2 }).slice(0, 80);
+    const { result } = await compositeResult(path, input);
+    assert.equal(result, 0);
+  });
+
+  test(`${path}: valid compositing still succeeds`, async () => {
+    const input = makeKtx2();
+    for (const name of ['ktx2web_composite', 'ktx2web_composite_alpha', 'ktx2web_composite_keyed']) {
+      const { result } = await compositeResult(path, input, name);
+      assert.ok(result > 0, `${name} returned ${result}`);
+    }
+  });
+}
+
+let failures = 0;
+for (const { name, run } of tests) {
+  try {
+    await run();
+    console.log(`ok ${name}`);
+  } catch (error) {
+    failures++;
+    console.error(`not ok ${name}: ${error.message}`);
+  }
+}
+if (failures) process.exitCode = 1;
+else console.log(`ok ${tests.length} security tests`);
