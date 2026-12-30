@@ -24,4 +24,5 @@ __pycache__/
 
 /bench/*.wasm
 !/bench/ktx2web.wasm
+!/bench/ktx2web_decoded.wasm
 /bench/smoke_ktx2tc_fmt

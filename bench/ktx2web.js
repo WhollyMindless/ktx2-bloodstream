@@ -16,8 +16,30 @@ function outputCapacity(bytes) {
   return blocks * 16 + levelCount * 24 + 8192;
 }
 
-export async function createCompositor(
+function textureInfo(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    width: view.getUint32(20, true),
+    height: view.getUint32(24, true),
+    levels: Math.max(1, view.getUint32(40, true)),
+  };
+}
+
+function rgbaLength(meta, level) {
+  const width = Math.max(1, Math.floor(meta.width / (2 ** level)));
+  const height = Math.max(1, Math.floor(meta.height / (2 ** level)));
+  return width * height * 4;
+}
+
+function blockCount(meta, level) {
+  const width = Math.max(1, Math.floor(meta.width / (2 ** level)));
+  const height = Math.max(1, Math.floor(meta.height / (2 ** level)));
+  return Math.ceil(width / 4) * Math.ceil(height / 4);
+}
+
+async function createSingleCompositor(
   url = new URL('./ktx2web.wasm', import.meta.url),
+  allowCache = true,
 ) {
   let memory;
   const imports = {
@@ -56,7 +78,97 @@ export async function createCompositor(
   memory = wasm.memory;
   wasm.__wasm_call_ctors();
 
-  return async function composite(base, overlays, alpha = false) {
+  // Alpha caching is opt-in. A key identifies immutable input bytes; replace it
+  // or call invalidateDecodedCache() after editing any input in place.
+  let decodedCache = null;
+  const clearDecodedCache = () => {
+    if (decodedCache === null) return;
+    for (let i = decodedCache.allocations.length - 1; i >= 0; i--) {
+      const [pointer, size] = decodedCache.allocations[i];
+      wasm.blood_free(pointer, size);
+    }
+    decodedCache = null;
+  };
+
+  const buildDecodedCache = (base, overlays, key) => {
+    const inputs = [base, ...overlays];
+    const metas = inputs.map(textureInfo);
+    const levels = metas[0].levels;
+    for (const meta of metas) {
+      if (meta.width !== metas[0].width || meta.height !== metas[0].height || meta.levels !== levels) {
+        throw new Error('Overlay metadata mismatch');
+      }
+    }
+    const arenaSize = metas.reduce((sum, meta) => sum + Array.from(
+      { length: levels }, (_, level) => rgbaLength(meta, level),
+    ).reduce((a, b) => a + b, 0), 0);
+    const maskArenaSize = metas.reduce((sum, meta) => sum + Array.from(
+      { length: levels }, (_, level) => blockCount(meta, level) * 5,
+    ).reduce((a, b) => a + b, 0), 0);
+    const tableEntries = inputs.length * levels * 2;
+    const tableBytes = tableEntries * 8;
+    const allocations = [];
+    const alloc = (size) => {
+      const pointer = wasm.blood_alloc(size, 16) >>> 0;
+      if (pointer === 0) throw new Error(`Could not allocate ${size} bytes`);
+      allocations.push([pointer, size]);
+      return pointer;
+    };
+    let arenaPointer = 0, tablePointer = 0, maskArenaPointer = 0, maskTablePointer = 0;
+
+    try {
+      arenaPointer = alloc(arenaSize);
+      tablePointer = alloc(tableBytes);
+      maskArenaPointer = alloc(maskArenaSize);
+      maskTablePointer = alloc(tableBytes);
+      let arenaOffset = 0, maskArenaOffset = 0;
+      for (let inputIndex = 0; inputIndex < inputs.length; inputIndex++) {
+        const bytes = inputs[inputIndex], meta = metas[inputIndex];
+        const inputPointer = wasm.blood_alloc(bytes.length, 16) >>> 0;
+        if (inputPointer === 0) throw new Error(`Could not allocate ${bytes.length} bytes`);
+        try {
+          new Uint8Array(memory.buffer).set(bytes, inputPointer);
+          for (let level = 0; level < levels; level++) {
+            const len = rgbaLength(meta, level), blocks = blockCount(meta, level);
+            const written = wasm.ktx2web_decode_rgba_level_masked(
+              inputPointer, bytes.length, level,
+              arenaPointer + arenaOffset, len,
+              maskArenaPointer + maskArenaOffset, blocks * 5,
+            ) >>> 0;
+            if (written !== len) throw new Error(`KTX2 decode failed for input ${inputIndex} level ${level}`);
+            const entry = (inputIndex * levels + level) * 2;
+            const table = new BigUint64Array(memory.buffer, tablePointer, tableEntries);
+            table[entry] = BigInt(arenaOffset);
+            table[entry + 1] = BigInt(len);
+            const maskTable = new BigUint64Array(memory.buffer, maskTablePointer, tableEntries);
+            maskTable[entry] = BigInt(maskArenaOffset);
+            maskTable[entry + 1] = BigInt(blocks * 5);
+            arenaOffset += len;
+            maskArenaOffset += blocks * 5;
+          }
+        } finally {
+          wasm.blood_free(inputPointer, bytes.length);
+        }
+      }
+      if (arenaOffset !== arenaSize || maskArenaOffset !== maskArenaSize) {
+        throw new Error('Decoded cache arena size mismatch');
+      }
+      return {
+        key, inputs, lengths: inputs.map(bytes => bytes.length), levels,
+        width: metas[0].width, height: metas[0].height,
+        arenaPointer, arenaSize, tablePointer, tableEntries,
+        maskArenaPointer, maskArenaSize, maskTablePointer, allocations,
+      };
+    } catch (error) {
+      for (let i = allocations.length - 1; i >= 0; i--) {
+        const [pointer, size] = allocations[i];
+        wasm.blood_free(pointer, size);
+      }
+      throw error;
+    }
+  };
+
+  const composite = async function (base, overlays, alpha = false, cacheKey) {
     if (overlays.length === 0) throw new Error('At least one overlay is required');
 
     const total = overlays.reduce((sum, bytes) => sum + bytes.length, 0);
@@ -73,8 +185,41 @@ export async function createCompositor(
       allocations.push([pointer, size]);
       return pointer;
     };
+    const copyOutput = (written, outputPointer) => {
+      if (written === 0) throw new Error('KTX2 compositing failed');
+      const result = new Uint8Array(written);
+      result.set(new Uint8Array(memory.buffer, outputPointer, written));
+      return result;
+    };
+    const canCache = allowCache && alpha && cacheKey !== undefined && cacheKey !== null
+      && typeof wasm.ktx2web_decode_rgba_level_masked === 'function'
+      && typeof wasm.ktx2web_composite_decoded_alpha === 'function';
 
     try {
+      if (canCache) {
+        const inputs = [base, ...overlays];
+        const matches = decodedCache !== null && decodedCache.key === cacheKey
+          && decodedCache.inputs.length === inputs.length
+          && decodedCache.inputs.every((bytes, i) => bytes === inputs[i]
+            && bytes.length === decodedCache.lengths[i]);
+        if (!matches) {
+          clearDecodedCache();
+          decodedCache = buildDecodedCache(base, overlays, cacheKey);
+        }
+        const outputPointer = alloc(outputSize);
+        const written = wasm.ktx2web_composite_decoded_alpha(
+          decodedCache.arenaPointer, decodedCache.arenaSize,
+          decodedCache.tablePointer, decodedCache.tableEntries,
+          decodedCache.maskArenaPointer, decodedCache.maskArenaSize,
+          decodedCache.maskTablePointer, decodedCache.tableEntries,
+          overlays.length, decodedCache.levels,
+          BigInt(decodedCache.width), BigInt(decodedCache.height),
+          outputPointer, outputSize,
+        ) >>> 0;
+        return copyOutput(written, outputPointer);
+      }
+
+      if (alpha) clearDecodedCache();
       const basePointer = alloc(base.length);
       const overlaysPointer = alloc(total);
       const tablePointer = alloc(overlays.length * 16);
@@ -99,11 +244,7 @@ export async function createCompositor(
         tablePointer, overlays.length * 2,
         outputPointer, outputSize,
       ) >>> 0;
-      if (written === 0) throw new Error('KTX2 compositing failed');
-
-      const result = new Uint8Array(written);
-      result.set(new Uint8Array(memory.buffer, outputPointer, written));
-      return result;
+      return copyOutput(written, outputPointer);
     } finally {
       for (let i = allocations.length - 1; i >= 0; i--) {
         const [pointer, size] = allocations[i];
@@ -111,4 +252,27 @@ export async function createCompositor(
       }
     }
   };
+  composite.invalidateDecodedCache = clearDecodedCache;
+  return composite;
+}
+
+// Keep normal compositing on the original module. Keyed alpha calls lazily load
+// a separate module so adding cache exports cannot change the original code path.
+export async function createCompositor(
+  url = new URL('./ktx2web.wasm', import.meta.url),
+  decodedUrl = new URL('./ktx2web_decoded.wasm', import.meta.url),
+) {
+  const original = await createSingleCompositor(url, false);
+  let cached = null;
+  const composite = async (base, overlays, alpha = false, cacheKey) => {
+    if (alpha && cacheKey !== undefined && cacheKey !== null) {
+      if (cached === null) cached = await createSingleCompositor(decodedUrl, true);
+      return cached(base, overlays, true, cacheKey);
+    }
+    return original(base, overlays, alpha);
+  };
+  composite.invalidateDecodedCache = () => {
+    if (cached !== null) cached.invalidateDecodedCache();
+  };
+  return composite;
 }

@@ -162,7 +162,7 @@
             compositorPromise, inputsPromise,
           ]);
           const [albedoBytes, ...overlayBytes] = inputs;
-          return { compositeBytes, albedoBytes, overlayBytes, fetchMs, wasmInitMs };
+          return { compositeBytes, albedoBytes, overlayBytes, fetchMs, wasmInitMs, cacheKey: {} };
         })();
       }
       return compositeAssetsPromise;
@@ -170,7 +170,7 @@
 
     async function loadCompositeAlbedo(view, assets, alpha) {
       const compositeStart = performance.now();
-      const merged = await assets.compositeBytes(assets.albedoBytes, assets.overlayBytes, alpha);
+      const merged = await assets.compositeBytes(assets.albedoBytes, assets.overlayBytes, alpha, assets.cacheKey);
       const compositeMs = performance.now() - compositeStart;
       const transcodeStart = performance.now();
       const texture = await makeTexture(view, merged);
@@ -181,8 +181,11 @@
     async function loadCompositePair() {
       const assets = await loadCompositeAssets();
       const alpha = await loadCompositeAlbedo(composite, assets, true);
+      const cachedStart = performance.now();
+      await assets.compositeBytes(assets.albedoBytes, assets.overlayBytes, true, assets.cacheKey);
+      const cachedCompositeMs = performance.now() - cachedStart;
       const fast = await loadCompositeAlbedo(fastComposite, assets, false);
-      return { assets, alpha, fast };
+      return { assets, alpha, fast, cachedCompositeMs };
     }
 
     function fitView(view, object) {
@@ -265,10 +268,10 @@
           view.controls.update();
         }
 
-        const { assets, alpha, fast } = compositeAlbedos;
+        const { assets, alpha, fast, cachedCompositeMs } = compositeAlbedos;
         status.textContent = [
           `Original: fetch ${originalAlbedo.fetchMs.toFixed(1)} ms + transcode ${originalAlbedo.transcodeMs.toFixed(1)} ms`,
-          `Alpha: composite ${alpha.compositeMs.toFixed(1)} ms + transcode ${alpha.transcodeMs.toFixed(1)} ms | Fast: composite ${fast.compositeMs.toFixed(1)} ms + transcode ${fast.transcodeMs.toFixed(1)} ms`,
+          `Alpha: composite ${alpha.compositeMs.toFixed(1)} ms (cached ${cachedCompositeMs.toFixed(1)} ms) + transcode ${alpha.transcodeMs.toFixed(1)} ms | Fast: composite ${fast.compositeMs.toFixed(1)} ms + transcode ${fast.transcodeMs.toFixed(1)} ms`,
           `Shared inputs: fetch ${assets.fetchMs.toFixed(1)} ms + WASM init ${assets.wasmInitMs.toFixed(1)} ms`,
           `Rotate any view — fast path copies opaque blocks only`,
         ].join('\n');

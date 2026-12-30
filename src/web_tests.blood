@@ -1,0 +1,158 @@
+namespace ktx2web
+
+// Test-only plain entry point; exported WASM functions cannot be called from
+// this helper. Keep its metadata layout in sync with the exported decoder.
+priv fn decode_rgba_level_masked_for_test(
+        data: [u8], level: u32, mut out: [u8], mut mask: [u8]
+) -> u32 fails { std.Malformed } {
+    let header = ktx2info.parse_header(data)?
+    let rgba = ktx2tc.transcode_level_fmt_with_header(data, header, level, ktx2tc.FMT_RGBA32)?
+    if rgba.len() > out.len() {
+        fail std.Malformed { at: 0 }
+    }
+    let w0 = header.pixel_width >> level.to_u64()
+    let h0 = header.pixel_height >> level.to_u64()
+    let w = if w0 == 0 { 1 } else { w0 }
+    let h = if h0 == 0 { 1 } else { h0 }
+    let blocks = ((w + 3) / 4) * ((h + 3) / 4)
+    if blocks == 0 || mask.len() < blocks * 5 {
+        fail std.Malformed { at: 0 }
+    }
+    let encoded = ktx2tc.level_bytes(data, header, level)?
+    let raw: Vec<u8> = if header.supercompression_scheme == 2 {
+        let level_info = ktx2info.parse_level(data, header, level)?
+        ktx2tc.decompress_zstd(encoded, level_info.uncompressed_byte_length)?
+    } else {
+        encoded.to_vec()
+    }
+    if blocks > raw.len() / 16 {
+        fail std.Malformed { at: 0 }
+    }
+    for block_index in 0..blocks {
+        let at = block_index * 16
+        let block = raw[at..at + 16]
+        let solid = ktx2uastc.is_solid(block)
+        let solid_flag = if solid {
+            if header.supercompression_scheme == 0 { 1 } else { 0 }
+        } else {
+            0
+        }
+        mask[block_index * 5] = solid_flag
+        if solid {
+            let color = solid_rgba(block)
+            for channel in 0..4 {
+                mask[block_index * 5 + 1 + channel] = color[channel]
+            }
+        }
+    }
+    let _ = std.slice.copy_bytes(mut out[..rgba.len()], rgba.view_of())
+    rgba.len().to_u32()
+}
+
+priv fn alpha_output_size(bh: ktx2info.Header) -> u64 {
+    loop (level: u64 = 0, size: u64 = 8192) {
+        if level >= bh.level_count {
+            break size
+        } else {
+            let w0 = bh.pixel_width >> level
+            let h0 = bh.pixel_height >> level
+            let width = if w0 == 0 { 1 } else { w0 }
+            let height = if h0 == 0 { 1 } else { h0 }
+            let blocks = ((width + 3) / 4) * ((height + 3) / 4)
+            continue(level + 1, size + blocks * 16 + 24)
+        }
+    }
+}
+
+priv fn decoded_alpha_matches(base: [u8], overlays: [u8], n: u32, table: [u64]) -> bool
+        fails { std.Malformed } {
+    let bh = ktx2info.parse_header(base)?
+    let levels = bh.level_count
+    let inputs: Vec<Vec<u8>> = Vec.with_capacity(n.to_u64() + 1)
+    inputs.push(base.to_vec())
+    loop (i: u64 = 0) {
+        if i >= n.to_u64() {
+            break
+        } else {
+            let off = table[i * 2]
+            let len = table[i * 2 + 1]
+            if off > overlays.len() || len > overlays.len() - off {
+                fail std.Malformed { at: 0 }
+            }
+            inputs.push(overlays[off..off + len].to_vec())
+            continue(i + 1)
+        }
+    }
+    let decoded: Vec<u8> = Vec.new()
+    let decoded_table: Vec<u64> = Vec.new()
+    let masks: Vec<u8> = Vec.new()
+    let mask_table: Vec<u64> = Vec.new()
+    for input_index in 0..inputs.len() {
+        let input = inputs[input_index].view_of()
+        for level in 0..levels {
+            let w0 = bh.pixel_width >> level
+            let h0 = bh.pixel_height >> level
+            let width = if w0 == 0 { 1 } else { w0 }
+            let height = if h0 == 0 { 1 } else { h0 }
+            let rgba_len = width * height * 4
+            let blocks = ((width + 3) / 4) * ((height + 3) / 4)
+            let rgba: Vec<u8> = Vec.filled(rgba_len, 0)
+            let metadata: Vec<u8> = Vec.filled(blocks * 5, 0)
+            let written = decode_rgba_level_masked_for_test(
+                input, level.to_u32(), mut rgba.view_of_mut(), mut metadata.view_of_mut())?
+            if written.to_u64() != rgba_len {
+                return false
+            }
+            let decoded_offset = decoded.len()
+            for byte in 0..rgba.len() {
+                decoded.push(rgba[byte])
+            }
+            decoded_table.push(decoded_offset)
+            decoded_table.push(rgba_len)
+            let mask_offset = masks.len()
+            for byte in 0..metadata.len() {
+                masks.push(metadata[byte])
+            }
+            mask_table.push(mask_offset)
+            mask_table.push(metadata.len())
+        }
+    }
+    let output_size = alpha_output_size(bh)
+    let expected: Vec<u8> = Vec.filled(output_size, 0)
+    let actual: Vec<u8> = Vec.filled(output_size, 0)
+    let expected_written = composite_alpha_inner(
+        base, overlays, n, table, mut expected.view_of_mut())?
+    let actual_written = composite_decoded_alpha_inner(
+        decoded.view_of(), decoded_table.view_of(), masks.view_of(), mask_table.view_of(),
+        n, levels.to_u32(), bh.pixel_width, bh.pixel_height, mut actual.view_of_mut())?
+    if expected_written == 0 || actual_written != expected_written {
+        return false
+    }
+    for i in 0..expected_written.to_u64() {
+        if expected[i] != actual[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "decoded alpha matches original for solid and zstd fixtures" {
+    provide { std.sys.SystemFs } {
+        let solid_base = std.sys.Fs.read("testdata/bench_base.ktx2")?
+        let solid_overlay = std.sys.Fs.read("testdata/color_overlay_00.ktx2")?
+        let (solid_overlays, solid_table) = packed_pair(
+            solid_overlay.view_of(), solid_overlay.view_of())
+        assert decoded_alpha_matches(
+            solid_base.view_of(), solid_overlays.view_of(), 2, solid_table.view_of())?
+        let zstd_base = std.sys.Fs.read("testdata/test_uastc_zstd.ktx2")?
+        let (zstd_overlays, zstd_table) = packed_pair(
+            zstd_base.view_of(), zstd_base.view_of())
+        assert decoded_alpha_matches(
+            zstd_base.view_of(), zstd_overlays.view_of(), 2, zstd_table.view_of())?
+        let mixed_overlay = std.sys.Fs.read("testdata/test_uastc_nzstd.ktx2")?
+        let (mixed_overlays, mixed_table) = packed_pair(
+            mixed_overlay.view_of(), mixed_overlay.view_of())
+        assert decoded_alpha_matches(
+            zstd_base.view_of(), mixed_overlays.view_of(), 2, mixed_table.view_of())?
+    }
+}
