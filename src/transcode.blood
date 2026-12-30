@@ -158,6 +158,16 @@ test "zstd decoding enforces the declared output limit" {
     }
 }
 
+test "zstd level metadata matches the UASTC block count" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc_zstd.ktx2")?
+        let header = ktx2info.parse_header(data.view_of())?
+        data[98] = 0
+        let failed = try { let _ = ktx2info.parse_level(data.view_of(), header, 0)?; false } catch { std.Malformed { .. } => true }
+        assert failed
+    }
+}
+
 test "pure Blood handles sub-4x4 mip blocks" {
     provide { std.sys.SystemFs } {
         let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?

@@ -150,6 +150,15 @@ for (const path of ['./ktx2web.wasm', './ktx2web_decoded.wasm']) {
     }
   });
 
+  test(`${path}: zstd metadata must match the UASTC block count`, async () => {
+    const input = bytes('../testdata/test_uastc_zstd.ktx2').slice();
+    const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+    view.setUint32(20, 1, true);
+    view.setUint32(24, 1, true);
+    const { result } = await decodeResult(path, input, 0, 4);
+    assert.equal(result, 0);
+  });
+
   test(`${path}: zstd output cannot trigger a header-sized allocation`, async () => {
     const original = bytes('../testdata/test_uastc_zstd.ktx2');
     const withExpected = (expected) => {

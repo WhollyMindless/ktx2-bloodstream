@@ -116,10 +116,23 @@ pub fn parse_level(d: [u8], header: Header, level: u32) -> Level fails { std.Mal
         fail std.Malformed { at: HEADER_SIZE }
     }
     let at = HEADER_SIZE + level_index * LEVEL_SIZE
+    let byte_offset = u64_at(d, at)
+    let byte_length = u64_at(d, at + 8)
+    let uncompressed_byte_length = u64_at(d, at + 16)
+    if header.vk_format == 0 && header.supercompression_scheme == 2 {
+        let w0 = header.pixel_width >> level_index
+        let h0 = header.pixel_height >> level_index
+        let width = if w0 == 0 { 1 } else { w0 }
+        let height = if h0 == 0 { 1 } else { h0 }
+        let blocks = ((width + 3) / 4) * ((height + 3) / 4)
+        if uncompressed_byte_length != blocks * 16 {
+            fail std.Malformed { at: at + 16 }
+        }
+    }
     Level {
-        byte_offset: u64_at(d, at),
-        byte_length: u64_at(d, at + 8),
-        uncompressed_byte_length: u64_at(d, at + 16),
+        byte_offset: byte_offset,
+        byte_length: byte_length,
+        uncompressed_byte_length: uncompressed_byte_length,
     }
 }
 
