@@ -461,6 +461,24 @@ priv fn composite_blocks_level(
     .Some(cur)
 }
 
+priv fn decoded_table_entries(n: u64, levels: u64) -> u64 fails { std.Malformed } {
+    if n == 0 || levels == 0 || n > ktx2info.MAX_OVERLAYS || levels > ktx2info.MAX_LEVEL_COUNT {
+        fail std.Malformed { at: 0 }
+    }
+    if n == std.u64.MAX {
+        fail std.Malformed { at: 0 }
+    }
+    let input_count = n + 1
+    if input_count > std.u64.MAX / levels {
+        fail std.Malformed { at: 0 }
+    }
+    let entries = input_count * levels
+    if entries > std.u64.MAX / 2 {
+        fail std.Malformed { at: 0 }
+    }
+    entries * 2
+}
+
 priv fn try_decoded_solid_level(
         masks: [u8], mask_table: [u64],
         n: u32, levels: u64, level: u64, width: u64, height: u64
@@ -470,7 +488,8 @@ priv fn try_decoded_solid_level(
     let by = (height + 3) / 4
     let blocks = bx * by
     let metadata_len = blocks * 5
-    if blocks == 0 || mask_table.len() < (n_u64 + 1) * levels * 2 {
+    let entries = decoded_table_entries(n_u64, levels)?
+    if blocks == 0 || mask_table.len() < entries {
         fail std.Malformed { at: 0 }
     }
     let current_colors: Vec<u8> = Vec.filled(blocks * 4, 0)
@@ -563,7 +582,9 @@ priv fn composite_decoded_alpha_inner(
 ) -> u32 fails { std.Malformed } {
     let n_u64 = n.to_u64()
     let levels = level_count.to_u64()
-    if n_u64 == 0 || levels == 0 || table.len() < (n_u64 + 1) * levels * 2 {
+    let entries = decoded_table_entries(n_u64, levels)?
+    ktx2info.validate_rgba_dimensions(width, height)?
+    if table.len() < entries || mask_table.len() < entries {
         fail std.Malformed { at: 0 }
     }
     let encoded_levels: Vec<Vec<u8>> = Vec.with_capacity(levels)
@@ -629,7 +650,7 @@ priv fn composite_alpha_inner(base: [u8], overlays: [u8], n: u32, table: [u64], 
         fails { std.Malformed } {
     let bh = ktx2info.parse_header(base)?
     let n_u64 = n.to_u64()
-    if n_u64 == 0 || table.len() < n_u64 * 2 || bh.level_count == 0 {
+    if n_u64 == 0 || n_u64 > ktx2info.MAX_OVERLAYS || table.len() < n_u64 * 2 || bh.level_count == 0 {
         fail std.Malformed { at: 0 }
     }
     let headers: Vec<ktx2info.Header> = Vec.with_capacity(n_u64)
@@ -712,7 +733,7 @@ priv fn composite_inner(base: [u8], overlays: [u8], n: u32, table: [u64], mut ou
         fails { std.Malformed } {
     let bh = ktx2info.parse_header(base)?
     let n_u64 = n.to_u64()
-    if table.len() < n_u64 * 2 || bh.level_count == 0 {
+    if n_u64 > ktx2info.MAX_OVERLAYS || table.len() < n_u64 * 2 || bh.level_count == 0 {
         fail std.Malformed { at: 0 }
     }
     loop (i: u64 = 0) {
@@ -770,7 +791,7 @@ priv fn composite_keyed_inner(base: [u8], overlays: [u8], n: u32, table: [u64], 
         fails { std.Malformed } {
     let bh = ktx2info.parse_header(base)?
     let n_u64 = n.to_u64()
-    if table.len() < n_u64 * 2 || bh.level_count == 0 {
+    if n_u64 > ktx2info.MAX_OVERLAYS || table.len() < n_u64 * 2 || bh.level_count == 0 {
         fail std.Malformed { at: 0 }
     }
     let headers: Vec<ktx2info.Header> = Vec.with_capacity(n_u64)

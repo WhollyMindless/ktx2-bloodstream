@@ -143,6 +143,15 @@ priv fn decoded_alpha_matches(base: [u8], overlays: [u8], n: u32, table: [u64]) 
     true
 }
 
+test "decoded table sizes reject overflow and excessive counts" {
+    let entries = decoded_table_entries(2, 9)?
+    assert entries == 54
+    let overflow = try { let _ = decoded_table_entries(0xFFFFFFFF, 0xFFFFFFFF)?; false } catch { std.Malformed { .. } => true }
+    assert overflow
+    let too_many = try { let _ = decoded_table_entries(257, 1)?; false } catch { std.Malformed { .. } => true }
+    assert too_many
+}
+
 test "decoded alpha matches original for solid and zstd fixtures" {
     provide { std.sys.SystemFs } {
         let solid_base = std.sys.Fs.read("testdata/bench_base.ktx2")?

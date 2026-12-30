@@ -118,6 +118,30 @@ for (const path of ['./ktx2web.wasm', './ktx2web_decoded.wasm']) {
     }
   });
 
+  test(`${path}: decoded count overflow returns malformed`, async () => {
+    const wasm = await instantiate(path);
+    const decodedPointer = allocation(wasm, 4);
+    const tablePointer = allocation(wasm, 16);
+    const maskPointer = allocation(wasm, 5);
+    const maskTablePointer = allocation(wasm, 16);
+    const outputPointer = allocation(wasm, 1024);
+    const allocations = [[decodedPointer, 4], [tablePointer, 16], [maskPointer, 5],
+      [maskTablePointer, 16], [outputPointer, 1024]];
+    try {
+      new Uint8Array(wasm.memory.buffer).set([1, 2, 3, 4], decodedPointer);
+      new Uint8Array(wasm.memory.buffer).set([1, 1, 2, 3, 4], maskPointer);
+      new BigUint64Array(wasm.memory.buffer, tablePointer, 2).set([0n, 4n]);
+      new BigUint64Array(wasm.memory.buffer, maskTablePointer, 2).set([0n, 5n]);
+      const result = wasm.ktx2web_composite_decoded_alpha(
+        decodedPointer, 4, tablePointer, 2, maskPointer, 5, maskTablePointer, 2,
+        0xffffffff, 0xffffffff, 4n, 4n, outputPointer, 1024,
+      ) >>> 0;
+      assert.equal(result, 0);
+    } finally {
+      for (const [pointer, size] of allocations.reverse()) wasm.blood_free(pointer, size);
+    }
+  });
+
   test(`${path}: zstd output cannot trigger a header-sized allocation`, async () => {
     const original = bytes('../testdata/test_uastc_zstd.ktx2');
     const withExpected = (expected) => {
@@ -146,6 +170,7 @@ test('public wrapper rejects malicious headers before allocation', async () => {
   expectedView.setBigUint64(96, BigInt(256 * 1024 * 1024 + 1), true);
   await assert.rejects(composite(hugeExpected, [valid]), /output is too large/);
   await assert.rejects(composite(new Uint8Array(20), [valid]), /truncated header/);
+  await assert.rejects(composite(valid, Array.from({ length: 257 }, () => valid)), /too many overlays/);
 });
 
 test('public wrapper supports valid original and cached paths with bounded memory', async () => {

@@ -1,5 +1,6 @@
 const PAGE_SIZE = 65536;
 const MAX_LEVEL_COUNT = 64;
+const MAX_OVERLAYS = 256;
 const MAX_RGBA_BYTES = 256 * 1024 * 1024;
 const MAX_ALLOCATION_BYTES = 512 * 1024 * 1024;
 const MAX_CACHE_BYTES = 512 * 1024 * 1024;
@@ -261,6 +262,7 @@ async function createSingleCompositor(
 
   const composite = async function (base, overlays, alpha = false, cacheKey) {
     if (!Array.isArray(overlays) || overlays.length === 0) throw new Error('At least one overlay is required');
+    if (overlays.length > MAX_OVERLAYS) invalid('too many overlays');
     const baseMeta = textureInfo(base);
     const overlayMetas = overlays.map(textureInfo);
     for (const meta of overlayMetas) {

@@ -12,6 +12,8 @@ pub const LEVEL_SIZE: u64 = 24
 
 pub const MAX_LEVEL_COUNT: u64 = 64
 
+pub const MAX_OVERLAYS: u64 = 256
+
 pub const MAX_RGBA_BYTES: u64 = 268435456
 
 pub fn validate_rgba_dimensions(width: u64, height: u64) fails { std.Malformed } {
