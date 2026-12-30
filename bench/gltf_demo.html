@@ -28,7 +28,7 @@
       <div id="composite" class="canvas-host"></div>
     </section>
     <section class="view">
-      <div class="label">Fast block copy (10 overlays)</div>
+      <div class="label">Fast opaque BC3 block copy (10 overlays)</div>
       <div id="fastComposite" class="canvas-host"></div>
     </section>
   </div>
@@ -205,6 +205,7 @@
       return { ...result, texture, transcodeMs };
     }
 
+    // Original decodes one input; both composite views use base plus ten overlays.
     async function loadCompositePair() {
       const assets = await loadCompositeAssets();
       const uncached = await measureComposite(assets, true);
@@ -318,7 +319,7 @@
           `Alpha warmed: median ${formatMs(warmedMs)} ms composite + transcode ${formatMs(alpha.transcodeMs)} ms | Fast: composite ${formatMs(fast.compositeMs)} ms + transcode ${formatMs(fast.transcodeMs)} ms`,
           `Cache: builds ${cacheDiagnostics.builds ?? 0}, hits ${cacheDiagnostics.hits ?? 0}, misses ${cacheDiagnostics.misses ?? 0}, fallbacks ${cacheDiagnostics.fallbacks ?? 0} | cache ${formatMiB(cacheDiagnostics.cacheBytes)} | ${hashText}`,
           `Shared inputs: fetch ${assets.fetchMs.toFixed(1)} ms + original WASM init ${assets.wasmInitMs.toFixed(1)} ms`,
-          `Rotate any view — fast path copies opaque blocks only`,
+          `Rotate any view — fast view copies opaque BC3 blocks only`,
         ].join('\n');
         requestRender();
       } catch (error) {
