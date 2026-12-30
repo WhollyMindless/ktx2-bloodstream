@@ -33,8 +33,12 @@ pub fn composite_alpha(base: [u8], overlays: [u8], n: u32, table: [u64], mut out
 pub fn decode_rgba_level(data: [u8], level: u32, mut out: [u8]) -> u32 {
     try {
         let header = ktx2info.parse_header(data)?
+        let rgba_len = ktx2tc.level_rgba_length(header, level)?
+        if rgba_len > out.len() {
+            fail std.Malformed { at: 0 }
+        }
         let rgba = ktx2tc.transcode_level_fmt_with_header(data, header, level, ktx2tc.FMT_RGBA32)?
-        if rgba.len() > out.len() {
+        if rgba.len() != rgba_len {
             fail std.Malformed { at: 0 }
         }
         let _ = std.slice.copy_bytes(mut out[..rgba.len()], rgba.view_of())
@@ -51,8 +55,12 @@ pub fn decode_rgba_level(data: [u8], level: u32, mut out: [u8]) -> u32 {
 pub fn decode_rgba_level_masked(data: [u8], level: u32, mut out: [u8], mut mask: [u8]) -> u32 {
     try {
         let header = ktx2info.parse_header(data)?
+        let rgba_len = ktx2tc.level_rgba_length(header, level)?
+        if rgba_len > out.len() {
+            fail std.Malformed { at: 0 }
+        }
         let rgba = ktx2tc.transcode_level_fmt_with_header(data, header, level, ktx2tc.FMT_RGBA32)?
-        if rgba.len() > out.len() {
+        if rgba.len() != rgba_len {
             fail std.Malformed { at: 0 }
         }
         let w0 = header.pixel_width >> level.to_u64()

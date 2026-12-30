@@ -150,6 +150,13 @@ for (const path of ['./ktx2web.wasm', './ktx2web_decoded.wasm']) {
     }
   });
 
+  test(`${path}: short output buffers are rejected before transcoding`, async () => {
+    const input = bytes('../testdata/bench_base.ktx2');
+    const { result, memory } = await decodeResult(path, input, 0, 4);
+    assert.equal(result, 0);
+    assert.ok(memory < 8 * 1024 * 1024, `short output triggered ${memory} bytes of memory`);
+  });
+
   test(`${path}: zstd metadata must match the UASTC block count`, async () => {
     const input = bytes('../testdata/test_uastc_zstd.ktx2').slice();
     const view = new DataView(input.buffer, input.byteOffset, input.byteLength);

@@ -16,6 +16,16 @@ priv fn level_height(header: ktx2info.Header, level: u32) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
+pub fn level_rgba_length(header: ktx2info.Header, level: u32) -> u64 fails { std.Malformed } {
+    if level.to_u64() >= header.level_count {
+        fail std.Malformed { at: 0 }
+    }
+    let width = level_width(header, level)
+    let height = level_height(header, level)
+    ktx2info.validate_rgba_dimensions(width, height)?
+    width * height * 4
+}
+
 pub fn level_bytes(data: [u8], header: ktx2info.Header, level: u32) -> [u8] fails { std.Malformed } {
     if header.vk_format != 0
        || (header.supercompression_scheme != 0 && header.supercompression_scheme != 2)
@@ -155,6 +165,16 @@ test "zstd decoding enforces the declared output limit" {
         assert too_small
         let exact = decompress_zstd(encoded, 65536)?
         assert exact.len() == 65536
+    }
+}
+
+test "level RGBA length validates the level before allocation" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc.ktx2")?
+        let header = ktx2info.parse_header(data.view_of())?
+        assert level_rgba_length(header, 0)? == 256 * 256 * 4
+        let failed = try { let _ = level_rgba_length(header, header.level_count.to_u32())?; false } catch { std.Malformed { .. } => true }
+        assert failed
     }
 }
 
