@@ -34,11 +34,8 @@ pub fn level_bytes(data: [u8], header: ktx2info.Header, level: u32) -> [u8] fail
 }
 
 pub fn decompress_zstd(compressed: [u8], expected: u64) -> Vec<u8> fails { std.Malformed } {
-    let decoder = std.compress.zstd.Decoder.new()
-    let decoded: Vec<u8> = Vec.with_capacity(expected)
-    try {
-        decoder.push(compressed, mut decoded)?
-        let _ = decoder.finish(mut decoded)?
+    let decoded: Vec<u8> = try {
+        std.compress.zstd.decompress(compressed, expected)?
     } catch {
         std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt |
         std.compress.zstd.Error.OutputTooLarge | std.compress.zstd.Error.UnsupportedDict |
@@ -146,6 +143,18 @@ test "pure Blood rejects malformed UASTC and zstd inputs" {
         corrupted[zlevel.byte_offset] = 0
         let zstd_failed = try { let _ = transcode_level_fmt(corrupted.view_of(), 0, FMT_BC3)?; false } catch { std.Malformed { .. } => true }
         assert zstd_failed
+    }
+}
+
+test "zstd decoding enforces the declared output limit" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("testdata/test_uastc_zstd.ktx2")?
+        let header = ktx2info.parse_header(data.view_of())?
+        let encoded = level_bytes(data.view_of(), header, 0)?
+        let too_small = try { let _ = decompress_zstd(encoded, 4096)?; false } catch { std.Malformed { .. } => true }
+        assert too_small
+        let exact = decompress_zstd(encoded, 65536)?
+        assert exact.len() == 65536
     }
 }
 

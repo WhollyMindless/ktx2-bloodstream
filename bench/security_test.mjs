@@ -70,16 +70,16 @@ async function compositeResult(path, input, exportName = 'ktx2web_composite') {
   }
 }
 
-async function decodeResult(path, input, level) {
+async function decodeResult(path, input, level, outputSize = 64) {
   const wasm = await instantiate(path);
   const inputPointer = allocation(wasm, input.length);
-  const outputPointer = allocation(wasm, 64);
+  const outputPointer = allocation(wasm, outputSize);
   try {
     new Uint8Array(wasm.memory.buffer).set(input, inputPointer);
-    return { result: wasm.ktx2web_decode_rgba_level(inputPointer, input.length, level, outputPointer, 64) >>> 0,
+    return { result: wasm.ktx2web_decode_rgba_level(inputPointer, input.length, level, outputPointer, outputSize) >>> 0,
       memory: wasm.memory.buffer.byteLength };
   } finally {
-    wasm.blood_free(outputPointer, 64);
+    wasm.blood_free(outputPointer, outputSize);
     wasm.blood_free(inputPointer, input.length);
   }
 }
@@ -107,6 +107,21 @@ for (const path of ['./ktx2web.wasm', './ktx2web_decoded.wasm']) {
       const { result } = await compositeResult(path, input, name);
       assert.ok(result > 0, `${name} returned ${result}`);
     }
+  });
+
+  test(`${path}: zstd output cannot trigger a header-sized allocation`, async () => {
+    const original = bytes('../testdata/test_uastc_zstd.ktx2');
+    const withExpected = (expected) => {
+      const input = original.slice();
+      new DataView(input.buffer, input.byteOffset, input.byteLength).setBigUint64(96, BigInt(expected), true);
+      return input;
+    };
+    const small = await decodeResult(path, withExpected(4096), 0, 256 * 256 * 4);
+    assert.equal(small.result, 0);
+    assert.ok(small.memory < 64 * 1024 * 1024, `small output grew to ${small.memory}`);
+    const huge = await decodeResult(path, withExpected(1024 * 1024 * 1024), 0, 256 * 256 * 4);
+    assert.equal(huge.result, 0);
+    assert.ok(huge.memory < 64 * 1024 * 1024, `huge declaration grew to ${huge.memory}`);
   });
 }
 
