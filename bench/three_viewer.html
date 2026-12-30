@@ -29,6 +29,7 @@ import * as THREE from 'three';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { textureInfo, outputCapacity, sumLengths, checkedAdd, checkedSize, sharedLayoutMatches,
+  sharedContentMatches, hashInputs, cacheSupported,
   MAX_OVERLAYS, MAX_RGBA_BYTES, MAX_WASM_MEMORY, MAX_INPUT_BYTES } from './ktx2web.js';
 
 const COUNT = 20;
@@ -226,7 +227,9 @@ async function preparePacked(baseBytes, overlayBytes) {
       table[i * 2 + 1] = BigInt(overlayBytes[i].length);
       off = checkedAdd(off, overlayBytes[i].byteLength, 'overlay offset');
     }
-    return { ovPtr, tablePtr, total, count: overlayBytes.length, prepareMs: performance.now() - start };
+    if (!cacheSupported()) throw new Error('Shared overlays require SHA-256');
+    const hashes = await hashInputs(overlayBytes);
+    return { ovPtr, tablePtr, total, count: overlayBytes.length, hashes, prepareMs: performance.now() - start };
   } catch (error) {
     if (ovPtr) state.exports.blood_free(ovPtr, total);
     if (tablePtr) state.exports.blood_free(tablePtr, tableBytes);
@@ -251,6 +254,9 @@ async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS, key
   const tableBytes = checkedSize(count * 16, 'overlay table');
   const outCap = outputCapacity(baseBytes, baseMeta);
   if (!sharedLayoutMatches(shared, count, total)) throw new Error('Shared overlay layout mismatch');
+  if (shared && !cacheSupported()) throw new Error('Shared overlays require SHA-256');
+  const sharedHashes = shared ? await hashInputs(overlayBytes) : null;
+  if (shared && !sharedContentMatches(shared, sharedHashes, count)) throw new Error('Shared overlay content mismatch');
   ensureMemory(checkedAdd(checkedAdd(baseBytes.byteLength, total, 'input working set'),
     checkedAdd(tableBytes, outCap, 'output working set'), 'working set'));
   const prepareStart = performance.now();
@@ -362,7 +368,7 @@ async function main() {
   status.textContent = 'Loading 20-overlay benchmark fixtures…';
   const benchmark = await loadBenchmarkInputs();
 
-  const shared = await preparePacked(benchmark.base, benchmark.overlays);
+  const shared = cacheSupported() ? await preparePacked(benchmark.base, benchmark.overlays) : null;
   try {
   status.textContent = 'Merging albedo, normal, and metallic/roughness with WASM…';
   const albedoResult = await mergeMap('albedo', benchmark, shared);

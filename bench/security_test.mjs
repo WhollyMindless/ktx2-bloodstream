@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { createCompositor, sharedLayoutMatches } from './ktx2web.js';
+import { createCompositor, sharedLayoutMatches, sharedContentMatches } from './ktx2web.js';
 
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
@@ -221,11 +221,20 @@ test('shared viewer layouts allow prefixes but reject mismatches', () => {
   assert.equal(sharedLayoutMatches(null, 5, 500), true);
 });
 
+test('shared viewer content checks reject same-size replacements', () => {
+  const shared = { count: 2, hashes: ['a', 'b'] };
+  assert.equal(sharedContentMatches(shared, ['a', 'b'], 2), true);
+  assert.equal(sharedContentMatches(shared, ['a'], 1), true);
+  assert.equal(sharedContentMatches(shared, ['x', 'b'], 2), false);
+  assert.equal(sharedContentMatches(shared, ['a'], 2), false);
+});
+
 test('deployed viewer uses checked input and allocation helpers', () => {
   const source = bytes('./three_viewer.html').toString('utf8');
   assert.match(source, /textureInfo\(baseBytes\)/);
   assert.match(source, /checkedSize\(n, 'allocation'\)/);
   assert.match(source, /sharedLayoutMatches\(shared, count, total\)/);
+  assert.match(source, /sharedContentMatches\(shared, sharedHashes, count\)/);
   assert.doesNotMatch(source, /const targetMB = 256/);
   assert.doesNotMatch(source, /function outputCapacity\(/);
 });
