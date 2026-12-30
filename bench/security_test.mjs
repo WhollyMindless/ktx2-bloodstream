@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createCompositor } from './ktx2web.js';
 
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
 
 function bytes(path) {
   return fs.readFileSync(new URL(path, import.meta.url));
+}
+
+function wasmDataUrl(path) {
+  return `data:application/wasm;base64,${bytes(path).toString('base64')}`;
+}
+
+async function makeCompositor() {
+  return createCompositor(wasmDataUrl('./ktx2web.wasm'), wasmDataUrl('./ktx2web_decoded.wasm'));
 }
 
 function makeKtx2({ width = 4, height = 4, levels = 1 } = {}) {
@@ -124,6 +133,35 @@ for (const path of ['./ktx2web.wasm', './ktx2web_decoded.wasm']) {
     assert.ok(huge.memory < 64 * 1024 * 1024, `huge declaration grew to ${huge.memory}`);
   });
 }
+
+test('public wrapper rejects malicious headers before allocation', async () => {
+  const composite = await makeCompositor();
+  const valid = makeKtx2();
+  const huge = makeKtx2({ width: 0xffffffff, height: 1 });
+  await assert.rejects(composite(huge, [valid]), /dimensions exceed the RGBA limit/);
+  await assert.rejects(composite(makeKtx2({ levels: 65 }), [valid]), /unsupported mip count/);
+  const hugeExpected = makeKtx2();
+  const expectedView = new DataView(hugeExpected.buffer);
+  expectedView.setUint32(44, 2, true);
+  expectedView.setBigUint64(96, BigInt(256 * 1024 * 1024 + 1), true);
+  await assert.rejects(composite(hugeExpected, [valid]), /output is too large/);
+  await assert.rejects(composite(new Uint8Array(20), [valid]), /truncated header/);
+});
+
+test('public wrapper supports valid original and cached paths with bounded memory', async () => {
+  const composite = await makeCompositor();
+  const input = makeKtx2();
+  const original = await composite(input, [input]);
+  assert.ok(original.length > 0);
+  assert.ok(composite.getDiagnostics().memoryBytes < 256 * 1024 * 1024);
+  const key = {};
+  const cached = await composite(input, [input], true, key);
+  assert.ok(cached.length > 0);
+  const warm = await composite(input, [input], true, key);
+  assert.ok(warm.length > 0);
+  assert.equal(composite.getDiagnostics().route, 'cached');
+  assert.equal(composite.getDiagnostics().hits, 1);
+});
 
 let failures = 0;
 for (const { name, run } of tests) {
