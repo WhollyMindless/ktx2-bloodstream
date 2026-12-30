@@ -153,7 +153,7 @@ async function createSingleCompositor(
     },
   };
 
-  const response = await fetch(url);
+  const response = await fetch(url, { cache: 'no-store' });
   if (!response.ok) throw new Error(`WASM fetch failed: HTTP ${response.status}`);
   const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), imports);
   const wasm = instance.exports;

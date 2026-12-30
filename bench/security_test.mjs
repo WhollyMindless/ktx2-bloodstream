@@ -229,6 +229,11 @@ test('shared viewer content checks reject same-size replacements', () => {
   assert.equal(sharedContentMatches(shared, ['a'], 2), false);
 });
 
+test('browser wrapper bypasses stale WASM caches', () => {
+  const source = bytes('./ktx2web.js').toString('utf8');
+  assert.match(source, /fetch\(url, \{ cache: 'no-store' \}\)/);
+});
+
 test('deployed viewer uses checked input and allocation helpers', () => {
   const source = bytes('./three_viewer.html').toString('utf8');
   assert.match(source, /textureInfo\(baseBytes\)/);
