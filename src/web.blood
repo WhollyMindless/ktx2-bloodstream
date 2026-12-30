@@ -44,8 +44,9 @@ pub fn decode_rgba_level(data: [u8], level: u32, mut out: [u8]) -> u32 {
     }
 }
 
-// Five bytes per block: eligibility flag, then RGBA when solid. Flag 1 is
-// eligible for the original uncompressed solid path; flag 0 forces generic.
+// Five bytes per block: eligibility flag, then RGBA when solid. Flag 2 at
+// the first block marks a fully solid uncompressed level; flag 1 is eligible
+// for the solid path, and flag 0 forces the generic path.
 @export("ktx2web_decode_rgba_level_masked")
 pub fn decode_rgba_level_masked(data: [u8], level: u32, mut out: [u8], mut mask: [u8]) -> u32 {
     try {
@@ -72,14 +73,18 @@ pub fn decode_rgba_level_masked(data: [u8], level: u32, mut out: [u8], mut mask:
         if blocks > raw.len() / 16 {
             fail std.Malformed { at: 0 }
         }
+        let all_solid = true
         for block_index in 0..blocks {
             let at = block_index * 16
             let block = raw[at..at + 16]
             let solid = ktx2uastc.is_solid(block)
-            let solid_flag = if solid {
+            let solid_flag: u8 = if solid {
                 if header.supercompression_scheme == 0 { 1 } else { 0 }
             } else {
                 0
+            }
+            if solid_flag == 0 {
+                all_solid = false
             }
             mask[block_index * 5] = solid_flag
             if solid {
@@ -88,6 +93,9 @@ pub fn decode_rgba_level_masked(data: [u8], level: u32, mut out: [u8], mut mask:
                     mask[block_index * 5 + 1 + channel] = color[channel]
                 }
             }
+        }
+        if all_solid {
+            mask[0] = 2
         }
         let _ = std.slice.copy_bytes(mut out[..rgba.len()], rgba.view_of())
         rgba.len().to_u32()
@@ -473,8 +481,13 @@ priv fn try_decoded_solid_level(
         || base_mask_len > masks.len() - base_mask_offset {
         fail std.Malformed { at: 0 }
     }
+    let base_first_flag = masks[base_mask_offset]
+    if base_first_flag == 0 {
+        return .None
+    }
+    let base_all_solid = base_first_flag == 2
     for block_index in 0..blocks {
-        if masks[base_mask_offset + block_index * 5] == 0 {
+        if !base_all_solid && masks[base_mask_offset + block_index * 5] == 0 {
             return .None
         }
         let color_at = base_mask_offset + block_index * 5 + 1
@@ -493,8 +506,13 @@ priv fn try_decoded_solid_level(
                 || overlay_mask_len > masks.len() - overlay_mask_offset {
                 fail std.Malformed { at: 0 }
             }
+            let overlay_first_flag = masks[overlay_mask_offset]
+            if overlay_first_flag == 0 {
+                return .None
+            }
+            let overlay_all_solid = overlay_first_flag == 2
             for block_index in 0..blocks {
-                if masks[overlay_mask_offset + block_index * 5] == 0 {
+                if !overlay_all_solid && masks[overlay_mask_offset + block_index * 5] == 0 {
                     return .None
                 }
                 let base_color = [

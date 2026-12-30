@@ -28,14 +28,18 @@ priv fn decode_rgba_level_masked_for_test(
     if blocks > raw.len() / 16 {
         fail std.Malformed { at: 0 }
     }
+    let all_solid = true
     for block_index in 0..blocks {
         let at = block_index * 16
         let block = raw[at..at + 16]
         let solid = ktx2uastc.is_solid(block)
-        let solid_flag = if solid {
+        let solid_flag: u8 = if solid {
             if header.supercompression_scheme == 0 { 1 } else { 0 }
         } else {
             0
+        }
+        if solid_flag == 0 {
+            all_solid = false
         }
         mask[block_index * 5] = solid_flag
         if solid {
@@ -44,6 +48,9 @@ priv fn decode_rgba_level_masked_for_test(
                 mask[block_index * 5 + 1 + channel] = color[channel]
             }
         }
+    }
+    if all_solid {
+        mask[0] = 2
     }
     let _ = std.slice.copy_bytes(mut out[..rgba.len()], rgba.view_of())
     rgba.len().to_u32()
