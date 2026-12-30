@@ -43,6 +43,14 @@ function makeKtx2({ width = 4, height = 4, levels = 1 } = {}) {
   return result;
 }
 
+function makeOpaqueKtx2() {
+  const input = makeKtx2();
+  const dataStart = 80 + 24;
+  input[dataStart + 3] = 0xe0;
+  input[dataStart + 4] = 0x1f;
+  return input;
+}
+
 async function instantiate(path) {
   const { instance } = await WebAssembly.instantiate(bytes(path), {});
   const wasm = instance.exports;
@@ -185,6 +193,22 @@ test('public wrapper supports valid original and cached paths with bounded memor
   const warm = await composite(input, [input], true, key);
   assert.ok(warm.length > 0);
   assert.equal(composite.getDiagnostics().route, 'cached');
+  assert.equal(composite.getDiagnostics().hits, 1);
+});
+
+test('cached alpha detects same-length input mutations', async () => {
+  const composite = await makeCompositor();
+  const base = makeOpaqueKtx2();
+  const overlay = makeOpaqueKtx2();
+  overlay[105] = 1;
+  const key = {};
+  const first = await composite(base, [overlay], true, key);
+  overlay[105] = 2;
+  const second = await composite(base, [overlay], true, key);
+  assert.notDeepEqual(second, first, 'mutated input reused stale decoded bytes');
+  assert.equal(composite.getDiagnostics().misses, 2);
+  const third = await composite(base, [overlay], true, key);
+  assert.deepEqual(third, second);
   assert.equal(composite.getDiagnostics().hits, 1);
 });
 

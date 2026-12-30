@@ -94,6 +94,17 @@ function sumLengths(lengths, label, limit) {
   return checkedSize(total, label, limit);
 }
 
+function cacheSupported() {
+  return typeof globalThis.crypto?.subtle?.digest === 'function';
+}
+
+async function hashInputs(inputs) {
+  return Promise.all(inputs.map(async (bytes) => {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  }));
+}
+
 async function createSingleCompositor(
   url = new URL('./ktx2web.wasm', import.meta.url),
   allowCache = true,
@@ -148,8 +159,8 @@ async function createSingleCompositor(
     }
   };
 
-  // Alpha caching is opt-in. A key identifies immutable input bytes; replace it
-  // or call invalidateDecodedCache() after editing any input in place.
+  // Alpha caching is opt-in. SHA-256 fingerprints detect in-place edits;
+  // cacheKey selects the entry, while content hashes prevent stale reuse.
   let decodedCache = null;
   const diagnostics = {
     builds: 0, hits: 0, misses: 0, fallbacks: 0, invalidations: 0,
@@ -165,7 +176,7 @@ async function createSingleCompositor(
     decodedCache = null;
   };
 
-  const buildDecodedCache = (base, overlays, key) => {
+  const buildDecodedCache = (base, overlays, key, hashes) => {
     const inputs = [base, ...overlays];
     const metas = inputs.map(textureInfo);
     const levels = metas[0].levels;
@@ -246,7 +257,7 @@ async function createSingleCompositor(
         throw new Error('Decoded cache arena size mismatch');
       }
       return {
-        key, inputs, lengths: inputs.map(bytes => bytes.byteLength), levels,
+        key, inputs, lengths: inputs.map(bytes => bytes.byteLength), hashes, levels,
         width: metas[0].width, height: metas[0].height,
         arenaPointer, arenaSize, tablePointer, tableEntries,
         maskArenaPointer, maskArenaSize, maskTablePointer, allocations,
@@ -273,7 +284,7 @@ async function createSingleCompositor(
     const total = sumLengths(overlays.map(bytes => bytes.byteLength), 'overlay bytes', MAX_INPUT_BYTES);
     const outputSize = outputCapacity(base, baseMeta);
     const tableBytes = checkedSize(checkedMul(overlays.length, 16, 'overlay table'), 'overlay table');
-    const canCache = allowCache && alpha && cacheKey !== undefined && cacheKey !== null
+    const canCache = allowCache && alpha && cacheKey !== undefined && cacheKey !== null && cacheSupported()
       && typeof wasm.ktx2web_decode_rgba_level_masked === 'function'
       && typeof wasm.ktx2web_composite_decoded_alpha === 'function';
 
@@ -300,16 +311,18 @@ async function createSingleCompositor(
     try {
       if (canCache) {
         const inputs = [base, ...overlays];
+        const hashes = await hashInputs(inputs);
         const matches = decodedCache !== null && decodedCache.key === cacheKey
           && decodedCache.inputs.length === inputs.length
           && decodedCache.inputs.every((bytes, i) => bytes === inputs[i]
-            && bytes.byteLength === decodedCache.lengths[i]);
+            && bytes.byteLength === decodedCache.lengths[i])
+          && decodedCache.hashes.every((hash, i) => hash === hashes[i]);
         let buildMs = 0, cacheHit = false;
         if (!matches) {
           diagnostics.misses++;
           clearDecodedCache();
           const buildStart = performance.now();
-          decodedCache = buildDecodedCache(base, overlays, cacheKey);
+          decodedCache = buildDecodedCache(base, overlays, cacheKey, hashes);
           buildMs = performance.now() - buildStart;
           diagnostics.builds++;
         } else {
@@ -401,7 +414,7 @@ export async function createCompositor(
   const original = await createSingleCompositor(url, false);
   let cached = null, decodedInitMs = null, lastRoute = 'original';
   const composite = async (base, overlays, alpha = false, cacheKey) => {
-    if (alpha && cacheKey !== undefined && cacheKey !== null) {
+    if (alpha && cacheKey !== undefined && cacheKey !== null && cacheSupported()) {
       lastRoute = 'cached';
       if (cached === null) {
         const initStart = performance.now();
