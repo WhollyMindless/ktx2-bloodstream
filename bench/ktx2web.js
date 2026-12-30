@@ -416,8 +416,8 @@ async function createSingleCompositor(
   return composite;
 }
 
-// Keep normal compositing on the original module. Keyed alpha calls lazily load
-// a separate module so adding cache exports cannot change the original code path.
+// Normal compositing uses the original entry point. Keyed alpha calls lazily
+// load the decoded module so cache support is initialized only when needed.
 export async function createCompositor(
   url = new URL('./ktx2web.wasm', import.meta.url),
   decodedUrl = new URL('./ktx2web_decoded.wasm', import.meta.url),
