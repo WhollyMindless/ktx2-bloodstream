@@ -94,6 +94,12 @@ function sumLengths(lengths, label, limit) {
   return checkedSize(total, label, limit);
 }
 
+function sharedLayoutMatches(shared, count, total) {
+  if (shared === null) return true;
+  return Number.isInteger(count) && count > 0 && count <= shared.count
+    && Number.isSafeInteger(total) && total >= 0 && total <= shared.total;
+}
+
 function cacheSupported() {
   return typeof globalThis.crypto?.subtle?.digest === 'function';
 }
@@ -449,6 +455,6 @@ export async function createCompositor(
 }
 
 export {
-  textureInfo, outputCapacity, sumLengths, checkedAdd, checkedMul, checkedSize,
+  textureInfo, outputCapacity, sumLengths, checkedAdd, checkedMul, checkedSize, sharedLayoutMatches,
   MAX_OVERLAYS, MAX_RGBA_BYTES, MAX_WASM_MEMORY, MAX_INPUT_BYTES, MAX_ALLOCATION_BYTES,
 };

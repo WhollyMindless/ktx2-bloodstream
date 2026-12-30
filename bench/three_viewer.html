@@ -28,7 +28,7 @@ body { margin: 0; background: #181818; color: white; font: 16px sans-serif; }
 import * as THREE from 'three';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
-import { textureInfo, outputCapacity, sumLengths, checkedAdd, checkedSize,
+import { textureInfo, outputCapacity, sumLengths, checkedAdd, checkedSize, sharedLayoutMatches,
   MAX_OVERLAYS, MAX_RGBA_BYTES, MAX_WASM_MEMORY, MAX_INPUT_BYTES } from './ktx2web.js';
 
 const COUNT = 20;
@@ -250,7 +250,7 @@ async function merge(baseBytes, overlayBytes, keepBytes = true, runs = RUNS, key
   const total = sumLengths(overlayBytes.map(bytes => bytes.byteLength), 'overlay bytes', MAX_INPUT_BYTES);
   const tableBytes = checkedSize(count * 16, 'overlay table');
   const outCap = outputCapacity(baseBytes, baseMeta);
-  if (shared && (shared.total !== total || shared.count !== count)) throw new Error('Shared overlay layout mismatch');
+  if (!sharedLayoutMatches(shared, count, total)) throw new Error('Shared overlay layout mismatch');
   ensureMemory(checkedAdd(checkedAdd(baseBytes.byteLength, total, 'input working set'),
     checkedAdd(tableBytes, outCap, 'output working set'), 'working set'));
   const prepareStart = performance.now();

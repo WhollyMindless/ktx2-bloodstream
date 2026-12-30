@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { createCompositor } from './ktx2web.js';
+import { createCompositor, sharedLayoutMatches } from './ktx2web.js';
 
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
@@ -212,10 +212,20 @@ test('public wrapper supports valid original and cached paths with bounded memor
   assert.equal(composite.getDiagnostics().hits, 1);
 });
 
+test('shared viewer layouts allow prefixes but reject mismatches', () => {
+  const shared = { count: 20, total: 2000 };
+  assert.equal(sharedLayoutMatches(shared, 5, 500), true);
+  assert.equal(sharedLayoutMatches(shared, 20, 2000), true);
+  assert.equal(sharedLayoutMatches(shared, 21, 2100), false);
+  assert.equal(sharedLayoutMatches(shared, 5, 2001), false);
+  assert.equal(sharedLayoutMatches(null, 5, 500), true);
+});
+
 test('deployed viewer uses checked input and allocation helpers', () => {
   const source = bytes('./three_viewer.html').toString('utf8');
   assert.match(source, /textureInfo\(baseBytes\)/);
   assert.match(source, /checkedSize\(n, 'allocation'\)/);
+  assert.match(source, /sharedLayoutMatches\(shared, count, total\)/);
   assert.doesNotMatch(source, /const targetMB = 256/);
   assert.doesNotMatch(source, /function outputCapacity\(/);
 });
