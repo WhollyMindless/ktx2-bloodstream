@@ -447,3 +447,8 @@ export async function createCompositor(
   };
   return composite;
 }
+
+export {
+  textureInfo, outputCapacity, sumLengths, checkedAdd, checkedMul, checkedSize,
+  MAX_OVERLAYS, MAX_RGBA_BYTES, MAX_WASM_MEMORY, MAX_INPUT_BYTES, MAX_ALLOCATION_BYTES,
+};

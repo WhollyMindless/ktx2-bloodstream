@@ -205,6 +205,14 @@ test('public wrapper supports valid original and cached paths with bounded memor
   assert.equal(composite.getDiagnostics().hits, 1);
 });
 
+test('deployed viewer uses checked input and allocation helpers', () => {
+  const source = bytes('./three_viewer.html').toString('utf8');
+  assert.match(source, /textureInfo\(baseBytes\)/);
+  assert.match(source, /checkedSize\(n, 'allocation'\)/);
+  assert.doesNotMatch(source, /const targetMB = 256/);
+  assert.doesNotMatch(source, /function outputCapacity\(/);
+});
+
 test('cached alpha detects same-length input mutations', async () => {
   const composite = await makeCompositor();
   const base = makeOpaqueKtx2();
