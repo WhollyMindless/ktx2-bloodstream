@@ -11,7 +11,7 @@ Combine an infinite number of KTX2 files into a single combined texture. It's fr
 
 [Static hero preview](bench/hero.png) · [Try the WebGL demo](https://abogartz.github.io/ktx2-bloodstream/bench/three_viewer.html) · [Minimal Three.js example](bench/simple.html)
 
-[![GLTF demo: original KTX2 vs 10-overlay WASM composite](bench/gltf_demo.png)](https://abogartz.github.io/ktx2-bloodstream/bench/gltf-demo.html)
+[![GLTF demo: original KTX2 vs 10-overlay WASM composite](bench/gltf_demo.png)](https://abogartz.github.io/ktx2-bloodstream/bench/gltf_demo.html)
 
 KTX2 is a texture file format. BC3 is the compressed GPU format used for the output. Mip levels are smaller copies used at a distance.
 

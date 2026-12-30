@@ -26,6 +26,7 @@ jobs:
           test -f bench/gltf_demo.html
           test -f bench/ktx2web.js
           test -f bench/ktx2web.wasm
+          test -f bench/ktx2web_decoded.wasm
           test -f testdata/bench_base.ktx2
           for i in $(seq -w 0 19); do
             test -f "testdata/color_overlay_${i}.ktx2"
@@ -44,8 +45,8 @@ jobs:
           set -eu
           rm -rf _pages
           mkdir -p _pages/bench _pages/testdata/visual _pages/testdata/dining_table/ktx2
-          cp bench/three_viewer.html bench/gltf_demo.html bench/ktx2web.js bench/ktx2web.wasm _pages/bench/
-          cp bench/gltf_demo.html _pages/bench/gltf-demo.html
+          cp bench/three_viewer.html bench/gltf_demo.html bench/ktx2web.js \
+            bench/ktx2web.wasm bench/ktx2web_decoded.wasm _pages/bench/
           cp testdata/bench_base.ktx2 testdata/color_overlay_*.ktx2 _pages/testdata/
           cp testdata/visual/normal_grid.ktx2 testdata/visual/metallic_roughness_grid.ktx2 _pages/testdata/visual/
           cp testdata/dining_table/dining_table_wasm.gltf testdata/dining_table/dining_table.bin _pages/testdata/dining_table/
