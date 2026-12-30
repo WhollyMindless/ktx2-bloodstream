@@ -229,6 +229,12 @@ test('shared viewer content checks reject same-size replacements', () => {
   assert.equal(sharedContentMatches(shared, ['a'], 2), false);
 });
 
+test('demo cannot silently skip composite hash verification', () => {
+  const source = bytes('./gltf_demo.html').toString('utf8');
+  assert.match(source, /SHA-256 is required for composite verification/);
+  assert.doesNotMatch(source, /hashStatus === 'unavailable'/);
+});
+
 test('browser wrapper bypasses stale WASM caches', () => {
   const source = bytes('./ktx2web.js').toString('utf8');
   assert.match(source, /fetch\(url, \{ cache: 'no-store' \}\)/);

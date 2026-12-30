@@ -110,7 +110,7 @@
     }
 
     async function sha256(bytes) {
-      if (!globalThis.crypto?.subtle) return null;
+      if (!globalThis.crypto?.subtle) throw new Error('SHA-256 is required for composite verification');
       const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
       return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
     }
@@ -218,9 +218,8 @@
       for (const result of warmed) warmedHashes.push(await sha256(result.bytes));
       const cacheDiagnostics = assets.compositeBytes.getDiagnostics?.() ?? {};
       const fast = await loadCompositeAlbedo(fastComposite, assets, false);
-      const knownHashes = [uncachedHash, firstHash, ...warmedHashes].filter(hash => hash !== null);
-      const hashStatus = knownHashes.length === 0 ? 'unavailable'
-        : knownHashes.every(hash => hash === knownHashes[0]) ? 'match' : 'mismatch';
+      const knownHashes = [uncachedHash, firstHash, ...warmedHashes];
+      const hashStatus = knownHashes.every(hash => hash === knownHashes[0]) ? 'match' : 'mismatch';
       if (hashStatus === 'mismatch') throw new Error('Composite output hashes differ');
       return {
         assets, uncached, alpha, warmed, fast, cacheDiagnostics, hashStatus,
@@ -310,8 +309,7 @@
 
         const { assets, uncached, alpha, warmedMs, fast, cacheDiagnostics, hashStatus } = compositeAlbedos;
         const first = alpha.diagnostics?.lastCall ?? {};
-        const hashText = hashStatus === 'match' ? 'SHA-256 match'
-          : hashStatus === 'unavailable' ? 'SHA-256 unavailable' : 'SHA-256 mismatch';
+        const hashText = hashStatus === 'match' ? 'SHA-256 match' : 'SHA-256 mismatch';
         status.textContent = [
           `Original: fetch ${originalAlbedo.fetchMs.toFixed(1)} ms + transcode ${originalAlbedo.transcodeMs.toFixed(1)} ms`,
           `Alpha uncached: composite ${formatMs(uncached.compositeMs)} ms`,
