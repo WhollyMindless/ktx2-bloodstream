@@ -81,8 +81,13 @@ async function createSingleCompositor(
   // Alpha caching is opt-in. A key identifies immutable input bytes; replace it
   // or call invalidateDecodedCache() after editing any input in place.
   let decodedCache = null;
+  const diagnostics = {
+    builds: 0, hits: 0, misses: 0, fallbacks: 0, invalidations: 0,
+    lastCall: null,
+  };
   const clearDecodedCache = () => {
     if (decodedCache === null) return;
+    diagnostics.invalidations++;
     for (let i = decodedCache.allocations.length - 1; i >= 0; i--) {
       const [pointer, size] = decodedCache.allocations[i];
       wasm.blood_free(pointer, size);
@@ -202,11 +207,20 @@ async function createSingleCompositor(
           && decodedCache.inputs.length === inputs.length
           && decodedCache.inputs.every((bytes, i) => bytes === inputs[i]
             && bytes.length === decodedCache.lengths[i]);
+        let buildMs = 0, cacheHit = false;
         if (!matches) {
+          diagnostics.misses++;
           clearDecodedCache();
+          const buildStart = performance.now();
           decodedCache = buildDecodedCache(base, overlays, cacheKey);
+          buildMs = performance.now() - buildStart;
+          diagnostics.builds++;
+        } else {
+          diagnostics.hits++;
+          cacheHit = true;
         }
         const outputPointer = alloc(outputSize);
+        const compositeStart = performance.now();
         const written = wasm.ktx2web_composite_decoded_alpha(
           decodedCache.arenaPointer, decodedCache.arenaSize,
           decodedCache.tablePointer, decodedCache.tableEntries,
@@ -216,9 +230,15 @@ async function createSingleCompositor(
           BigInt(decodedCache.width), BigInt(decodedCache.height),
           outputPointer, outputSize,
         ) >>> 0;
-        return copyOutput(written, outputPointer);
+        const compositeMs = performance.now() - compositeStart;
+        const copyStart = performance.now();
+        const result = copyOutput(written, outputPointer);
+        const copyMs = performance.now() - copyStart;
+        diagnostics.lastCall = { mode: 'decoded', cacheHit, buildMs, compositeMs, copyMs };
+        return result;
       }
 
+      if (alpha && cacheKey !== undefined && cacheKey !== null) diagnostics.fallbacks++;
       if (alpha) clearDecodedCache();
       const basePointer = alloc(base.length);
       const overlaysPointer = alloc(total);
@@ -238,13 +258,22 @@ async function createSingleCompositor(
       }
 
       const compositeName = alpha ? 'ktx2web_composite_alpha' : 'ktx2web_composite';
+      const compositeStart = performance.now();
       const written = wasm[compositeName](
         basePointer, base.length,
         overlaysPointer, total, overlays.length,
         tablePointer, overlays.length * 2,
         outputPointer, outputSize,
       ) >>> 0;
-      return copyOutput(written, outputPointer);
+      const compositeMs = performance.now() - compositeStart;
+      const copyStart = performance.now();
+      const result = copyOutput(written, outputPointer);
+      const copyMs = performance.now() - copyStart;
+      diagnostics.lastCall = {
+        mode: alpha ? 'original-alpha' : 'original-fast', cacheHit: false,
+        buildMs: 0, compositeMs, copyMs,
+      };
+      return result;
     } finally {
       for (let i = allocations.length - 1; i >= 0; i--) {
         const [pointer, size] = allocations[i];
@@ -252,6 +281,14 @@ async function createSingleCompositor(
       }
     }
   };
+  composite.getDiagnostics = () => ({
+    ...diagnostics,
+    lastCall: diagnostics.lastCall === null ? null : { ...diagnostics.lastCall },
+    memoryBytes: memory.buffer.byteLength,
+    cacheBytes: decodedCache === null ? 0 : decodedCache.allocations.reduce(
+      (sum, [, size]) => sum + size, 0,
+    ),
+  });
   composite.invalidateDecodedCache = clearDecodedCache;
   return composite;
 }
@@ -263,13 +300,35 @@ export async function createCompositor(
   decodedUrl = new URL('./ktx2web_decoded.wasm', import.meta.url),
 ) {
   const original = await createSingleCompositor(url, false);
-  let cached = null;
+  let cached = null, decodedInitMs = null, lastRoute = 'original';
   const composite = async (base, overlays, alpha = false, cacheKey) => {
     if (alpha && cacheKey !== undefined && cacheKey !== null) {
-      if (cached === null) cached = await createSingleCompositor(decodedUrl, true);
+      lastRoute = 'cached';
+      if (cached === null) {
+        const initStart = performance.now();
+        cached = await createSingleCompositor(decodedUrl, true);
+        decodedInitMs = performance.now() - initStart;
+      }
       return cached(base, overlays, true, cacheKey);
     }
+    lastRoute = 'original';
     return original(base, overlays, alpha);
+  };
+  composite.getDiagnostics = () => {
+    const source = lastRoute === 'cached' && cached !== null ? cached : original;
+    const current = source.getDiagnostics?.() ?? {};
+    const cachedDiagnostics = cached?.getDiagnostics?.() ?? {};
+    return {
+      ...current,
+      builds: cachedDiagnostics.builds ?? current.builds ?? 0,
+      hits: cachedDiagnostics.hits ?? current.hits ?? 0,
+      misses: cachedDiagnostics.misses ?? current.misses ?? 0,
+      fallbacks: cachedDiagnostics.fallbacks ?? current.fallbacks ?? 0,
+      invalidations: cachedDiagnostics.invalidations ?? current.invalidations ?? 0,
+      cacheBytes: cachedDiagnostics.cacheBytes ?? 0,
+      decodedMemoryBytes: cachedDiagnostics.memoryBytes ?? null,
+      decodedInitMs, route: lastRoute,
+    };
   };
   composite.invalidateDecodedCache = () => {
     if (cached !== null) cached.invalidateDecodedCache();

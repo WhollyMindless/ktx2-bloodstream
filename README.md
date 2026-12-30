@@ -71,6 +71,18 @@ blood lint
 
 After building `ktx2copy` and `ktx2png`, run `python3 bench/visual_test.py` for the pixel-level visual checks.
 
+### Alpha compositing A/B harness
+
+If you are changing alpha compositing, you can use the Node harness to compare WASM builds without a browser. From the repository root, run:
+
+```sh
+node bench/alpha_bench.mjs --mode all --case demo-alpha --runs 15 --rounds 5 --out output/alpha_ab.jsonl
+```
+
+Use `--mode paired` to compare the original compositor in baseline and candidate WASM files, `--mode cache` to compare original and decoded-arena compositing in the candidate, or `--mode all` to run both. Pass `--candidate` and `--baseline` to select other WASM files. Use `--case bench-alpha` for the all-solid control or `--case demo-fast` for the non-alpha control.
+
+The JSONL output includes per-round median, mean, minimum, and maximum timings, output SHA-256 hashes, cache arena bytes, and WASM memory bytes. The command also prints overall median timings. Hash mismatches stop the run. The default candidate is `bench/ktx2web_decoded.wasm`; the default baseline is `bench/ktx2web.wasm`.
+
 ## Limits
 
 By default, the compositor does not blend soft alpha edges. Inputs must have matching dimensions and mip counts, and overlays must be block-aligned and opaque where they replace the base.

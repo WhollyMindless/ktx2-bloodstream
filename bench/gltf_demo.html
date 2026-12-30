@@ -6,7 +6,7 @@
   <style>
     html, body { margin: 0; height: 100%; overflow: hidden; background: #202020; color: white; font: 14px sans-serif; }
     #status { position: fixed; z-index: 2; padding: 10px 12px; white-space: pre-wrap; font-size: 12px; line-height: 1.35; }
-    #views { display: flex; gap: 8px; height: 100vh; padding-top: 92px; box-sizing: border-box; }
+    #views { display: flex; gap: 8px; height: 100vh; padding-top: 142px; box-sizing: border-box; }
     .view { flex: 1; min-width: 0; display: flex; flex-direction: column; }
     .label { padding: 5px 8px; background: #181818; }
     .canvas-host { flex: 1; min-height: 0; }
@@ -109,6 +109,26 @@
       return new Uint8Array(await response.arrayBuffer());
     }
 
+    async function sha256(bytes) {
+      if (!globalThis.crypto?.subtle) return null;
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+      return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    }
+
+    function median(values) {
+      const sorted = [...values].sort((a, b) => a - b);
+      const middle = Math.floor(sorted.length / 2);
+      return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+    }
+
+    function formatMs(value) {
+      return Number.isFinite(value) ? value.toFixed(1) : 'n/a';
+    }
+
+    function formatMiB(value) {
+      return Number.isFinite(value) ? `${(value / 1048576).toFixed(1)} MiB` : 'n/a';
+    }
+
     async function makeTexture(view, bytes) {
       const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
       try {
@@ -168,24 +188,43 @@
       return compositeAssetsPromise;
     }
 
-    async function loadCompositeAlbedo(view, assets, alpha) {
+    async function measureComposite(assets, alpha, cacheKey) {
       const compositeStart = performance.now();
-      const merged = await assets.compositeBytes(assets.albedoBytes, assets.overlayBytes, alpha, assets.cacheKey);
-      const compositeMs = performance.now() - compositeStart;
+      const bytes = await assets.compositeBytes(assets.albedoBytes, assets.overlayBytes, alpha, cacheKey);
+      return {
+        bytes, compositeMs: performance.now() - compositeStart,
+        diagnostics: assets.compositeBytes.getDiagnostics?.() ?? {},
+      };
+    }
+
+    async function loadCompositeAlbedo(view, assets, alpha, cacheKey = assets.cacheKey) {
+      const result = await measureComposite(assets, alpha, cacheKey);
       const transcodeStart = performance.now();
-      const texture = await makeTexture(view, merged);
+      const texture = await makeTexture(view, result.bytes);
       const transcodeMs = performance.now() - transcodeStart;
-      return { texture, compositeMs, transcodeMs };
+      return { ...result, texture, transcodeMs };
     }
 
     async function loadCompositePair() {
       const assets = await loadCompositeAssets();
-      const alpha = await loadCompositeAlbedo(composite, assets, true);
-      const cachedStart = performance.now();
-      await assets.compositeBytes(assets.albedoBytes, assets.overlayBytes, true, assets.cacheKey);
-      const cachedCompositeMs = performance.now() - cachedStart;
+      const uncached = await measureComposite(assets, true);
+      const uncachedHash = await sha256(uncached.bytes);
+      const alpha = await loadCompositeAlbedo(composite, assets, true, assets.cacheKey);
+      const firstHash = await sha256(alpha.bytes);
+      const warmed = [];
+      for (let i = 0; i < 3; i++) warmed.push(await measureComposite(assets, true, assets.cacheKey));
+      const warmedHashes = [];
+      for (const result of warmed) warmedHashes.push(await sha256(result.bytes));
+      const cacheDiagnostics = assets.compositeBytes.getDiagnostics?.() ?? {};
       const fast = await loadCompositeAlbedo(fastComposite, assets, false);
-      return { assets, alpha, fast, cachedCompositeMs };
+      const knownHashes = [uncachedHash, firstHash, ...warmedHashes].filter(hash => hash !== null);
+      const hashStatus = knownHashes.length === 0 ? 'unavailable'
+        : knownHashes.every(hash => hash === knownHashes[0]) ? 'match' : 'mismatch';
+      if (hashStatus === 'mismatch') throw new Error('Composite output hashes differ');
+      return {
+        assets, uncached, alpha, warmed, fast, cacheDiagnostics, hashStatus,
+        warmedMs: median(warmed.map(result => result.compositeMs)),
+      };
     }
 
     function fitView(view, object) {
@@ -268,11 +307,17 @@
           view.controls.update();
         }
 
-        const { assets, alpha, fast, cachedCompositeMs } = compositeAlbedos;
+        const { assets, uncached, alpha, warmedMs, fast, cacheDiagnostics, hashStatus } = compositeAlbedos;
+        const first = alpha.diagnostics?.lastCall ?? {};
+        const hashText = hashStatus === 'match' ? 'SHA-256 match'
+          : hashStatus === 'unavailable' ? 'SHA-256 unavailable' : 'SHA-256 mismatch';
         status.textContent = [
           `Original: fetch ${originalAlbedo.fetchMs.toFixed(1)} ms + transcode ${originalAlbedo.transcodeMs.toFixed(1)} ms`,
-          `Alpha: composite ${alpha.compositeMs.toFixed(1)} ms (cached ${cachedCompositeMs.toFixed(1)} ms) + transcode ${alpha.transcodeMs.toFixed(1)} ms | Fast: composite ${fast.compositeMs.toFixed(1)} ms + transcode ${fast.transcodeMs.toFixed(1)} ms`,
-          `Shared inputs: fetch ${assets.fetchMs.toFixed(1)} ms + WASM init ${assets.wasmInitMs.toFixed(1)} ms`,
+          `Alpha uncached: composite ${formatMs(uncached.compositeMs)} ms`,
+          `Alpha first: init ${formatMs(alpha.diagnostics?.decodedInitMs)} + build ${formatMs(first.buildMs)} + composite ${formatMs(first.compositeMs)} + copy ${formatMs(first.copyMs)} ms`,
+          `Alpha warmed: median ${formatMs(warmedMs)} ms composite + transcode ${formatMs(alpha.transcodeMs)} ms | Fast: composite ${formatMs(fast.compositeMs)} ms + transcode ${formatMs(fast.transcodeMs)} ms`,
+          `Cache: builds ${cacheDiagnostics.builds ?? 0}, hits ${cacheDiagnostics.hits ?? 0}, misses ${cacheDiagnostics.misses ?? 0}, fallbacks ${cacheDiagnostics.fallbacks ?? 0} | cache ${formatMiB(cacheDiagnostics.cacheBytes)} | ${hashText}`,
+          `Shared inputs: fetch ${assets.fetchMs.toFixed(1)} ms + original WASM init ${assets.wasmInitMs.toFixed(1)} ms`,
           `Rotate any view — fast path copies opaque blocks only`,
         ].join('\n');
         requestRender();
